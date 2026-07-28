@@ -29,6 +29,8 @@ pub struct Config {
     pub backoff: BackoffConfig,
     #[serde(default)]
     pub feeds: Vec<FeedConfig>,
+    #[serde(default)]
+    pub truthsocial: Vec<TruthSocialConfig>,
 
     /// Loaded from tickers.toml, merged in at load time.
     #[serde(skip)]
@@ -127,8 +129,58 @@ pub struct FeedConfig {
     pub headers: BTreeMap<String, String>,
 }
 
+/// A single Truth Social account, read through the Mastodon-compatible API the
+/// platform is built on. See README "Truth Social" for what is and is not known
+/// about this endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TruthSocialConfig {
+    pub id: String,
+    /// Handle without the leading `@`.
+    pub account: String,
+    #[serde(default = "d_truth_base")]
+    pub base_url: String,
+    /// Skips the `/accounts/lookup` call when set. Account ids are stable, so
+    /// pinning one after the first successful probe saves a request per restart.
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default = "d_tier")]
+    pub tier: u8,
+    #[serde(default)]
+    pub topics: Vec<String>,
+    #[serde(default)]
+    pub poll_interval_secs: Option<u64>,
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    /// Name of the environment variable holding a bearer token. The token is
+    /// never stored in config, so this file stays safe to commit.
+    #[serde(default)]
+    pub bearer_token_env: Option<String>,
+    #[serde(default = "d_true")]
+    pub exclude_replies: bool,
+    /// Re-truths carry the boosted post's content and permalink.
+    #[serde(default = "d_true")]
+    pub include_reblogs: bool,
+    #[serde(default = "d_status_limit")]
+    pub limit: u32,
+}
+
+/// Everything the supervisor needs to run a source, independent of its kind.
+#[derive(Debug, Clone)]
+pub struct SourceMeta {
+    pub tier: u8,
+    pub topics: Vec<String>,
+    pub poll_interval: std::time::Duration,
+    pub enabled: bool,
+}
+
 fn d_true() -> bool {
     true
+}
+fn d_truth_base() -> String {
+    "https://truthsocial.com".to_string()
+}
+fn d_status_limit() -> u32 {
+    40
 }
 fn d_tier() -> u8 {
     2
@@ -242,15 +294,35 @@ fn load_keyword_file(path: &Path, section: &str) -> Result<BTreeMap<String, Vec<
 }
 
 fn validate(cfg: &Config) -> Result<()> {
+    // Ids are shared across every source kind: they key health rows, dedup
+    // provenance and the supervisor's task table.
     let mut seen = std::collections::HashSet::new();
     for feed in &cfg.feeds {
         anyhow::ensure!(
             seen.insert(feed.id.as_str()),
-            "duplicate feed id {:?} — ids must be unique, they key health and dedup state",
+            "duplicate source id {:?} — ids must be unique, they key health and dedup state",
             feed.id
         );
         url::Url::parse(&feed.url)
             .with_context(|| format!("feed {:?} has an unparseable url {:?}", feed.id, feed.url))?;
+    }
+    for account in &cfg.truthsocial {
+        anyhow::ensure!(
+            seen.insert(account.id.as_str()),
+            "duplicate source id {:?} — ids must be unique, they key health and dedup state",
+            account.id
+        );
+        url::Url::parse(&account.base_url).with_context(|| {
+            format!(
+                "truthsocial {:?} has an unparseable base_url {:?}",
+                account.id, account.base_url
+            )
+        })?;
+        anyhow::ensure!(
+            !account.account.trim().is_empty(),
+            "truthsocial {:?} has an empty account handle",
+            account.id
+        );
     }
     anyhow::ensure!(
         (0.0..=1.0).contains(&cfg.scoring.threshold),
@@ -277,5 +349,37 @@ impl Config {
 
     pub fn feed(&self, id: &str) -> Option<&FeedConfig> {
         self.feeds.iter().find(|f| f.id == id)
+    }
+
+    pub fn truthsocial(&self, id: &str) -> Option<&TruthSocialConfig> {
+        self.truthsocial.iter().find(|t| t.id == id)
+    }
+
+    fn interval(&self, override_secs: Option<u64>) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            override_secs
+                .unwrap_or(self.ingest.default_poll_interval_secs)
+                .max(1),
+        )
+    }
+
+    /// Kind-agnostic view of a source, so the supervisor loop does not branch on
+    /// adapter type on every iteration.
+    pub fn source_meta(&self, id: &str) -> Option<SourceMeta> {
+        if let Some(feed) = self.feed(id) {
+            return Some(SourceMeta {
+                tier: feed.tier,
+                topics: feed.topics.clone(),
+                poll_interval: self.interval(feed.poll_interval_secs),
+                enabled: feed.enabled,
+            });
+        }
+        let account = self.truthsocial(id)?;
+        Some(SourceMeta {
+            tier: account.tier,
+            topics: account.topics.clone(),
+            poll_interval: self.interval(account.poll_interval_secs),
+            enabled: account.enabled,
+        })
     }
 }

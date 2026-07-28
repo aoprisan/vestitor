@@ -4,13 +4,12 @@ News **alerting** ingestion for 0DTE index and single-name options. One process,
 one task per source, one normalized event stream. No UI, no browser polling, no
 LLM in the ingestion path, no database.
 
-**Phase 1 status: adapter 1 (RSS/Atom) complete.** Adapter 2 (Hormuz wire
-keyword filter) and adapter 3 (Truth Social) are not built — see
-[Next](#next-adapters-2-and-3).
+**Phase 1 status: adapters 1 (RSS/Atom) and 3 (Truth Social) complete.**
+Adapter 2 (Hormuz wire keyword filter) is not built — see [Next](#next-adapter-2).
 
 ```sh
 just run                  # start the service
-just probe                # fetch every feed once, report what actually works
+just probe                # fetch every source once, report what actually works
 curl -N localhost:8787/stream
 just check                # fmt + clippy -D warnings + tests
 ```
@@ -20,8 +19,9 @@ just check                # fmt + clippy -D warnings + tests
 ## Read this first: what is and is not verified
 
 This was built in a sandbox whose egress policy blocks every host except
-package registries. Every feed URL below returned `tunnel error: unsuccessful`
-at the proxy, so **the feed list has not been confirmed against the live web.**
+package registries. Every source below — every feed URL and the Truth Social
+API — returned `tunnel error: unsuccessful` at the proxy, so **the source list
+has not been confirmed against the live web.**
 
 What that means concretely:
 
@@ -30,37 +30,45 @@ What that means concretely:
   fan-out, and all three HTTP routes. Five integration tests
   (`tests/ingestion.rs`) drive the real adapter over real HTTP against a local
   server and assert on real output. `just check` passes clean.
-- **Verified:** failure behaviour. With all 23 feeds unreachable the service
+- **Verified:** failure behaviour. With all 24 sources unreachable the service
   starts, each adapter fails independently, backs off, and `/health` reports
   `degraded` with a per-adapter error. The stream stays empty. That is the
   intended "clear failure", not a silent success.
 - **Not verified:** that any given URL in `config/vestitor.toml` is live, still
-  serves RSS, and is not IP-blocked from your VPS.
+  serves RSS, and is not IP-blocked from your VPS; and whether the Truth Social
+  API still answers, needs a token, or has been withdrawn.
 
-**So the first thing to run on the VPS is `just probe`.** It fetches every feed
-once and prints status, item count and the age of the newest entry, exiting
-non-zero if any enabled feed is broken:
+**So the first thing to run on the VPS is `just probe`.** It fetches every
+source once and prints status, item count and the age of the newest entry,
+exiting non-zero if any enabled source is broken:
 
 ```
-FEED                  TIER      MS    ITEMS  RESULT
-nvidia-newsroom          1     412       25  ok  newest 34m ago  [NVIDIA Newsroom]
-tsmc-news                1     180        -  FAIL  HTTP 404 Not Found
+SOURCE                       KIND   TIER      MS  ITEMS  RESULT
+nvidia-newsroom              rss       1     412     25  ok  newest 34m ago  [NVIDIA Newsroom]
+truthsocial-realdonaldtrump  truth     1     380     40  ok  newest 6m ago   [@realDonaldTrump id=1077...]
+tsmc-news                    rss       1     180      -  FAIL  HTTP 404 Not Found
 ```
 
-Feeds most likely to need fixing are flagged in the config comments:
+For Truth Social it exercises both calls the adapter makes — account lookup then
+statuses — so a failure names the step that broke and, on a 401/403, whether a
+token is missing or was rejected.
+
+Sources most likely to need fixing are flagged in the config comments:
 `tsmc-news`, `asml-news` and `anthropic-news` use the least conventional URL
-shapes. Editing the list needs no rebuild and no restart.
+shapes, and the Truth Social endpoint is unconfirmed. Editing the list needs no
+rebuild and no restart.
 
 ---
 
 ## Design
 
 ```
-                  ┌──────────────┐
-   RSS feed  ───► │ adapter task │──┐
-   RSS feed  ───► │ adapter task │──┤
-   (one task,     │     ...      │  │   RawItem
-    own interval, └──────────────┘  ▼
+                     ┌──────────────┐
+   RSS feed     ───► │ adapter task │──┐
+   RSS feed     ───► │ adapter task │──┤
+   Truth Social ───► │ adapter task │──┤
+   (one task,        │     ...      │  │   RawItem
+    own interval,    └──────────────┘  ▼
     own backoff)                ┌────────────────────────────────────┐
                                 │ pipeline                           │
                                 │ resolve → canonicalize → dedup     │
@@ -74,16 +82,22 @@ Adapters only fetch and parse. Everything else — identity, dedup, tagging,
 scoring, persistence — lives in one pipeline, so every source is treated
 identically and a new adapter is cheap to add.
 
-**Failure isolation.** Each feed is an independent tokio task with its own poll
-interval and its own exponential backoff (5s doubling to a 600s cap, ±20%
-jitter). A feed that hangs, 500s, or serves garbage XML affects nothing but its
-own task and its own `/health` row. Start times are staggered by a hash of the
-feed id so twenty feeds do not fire in lockstep.
+**Failure isolation.** Each source is an independent tokio task with its own
+poll interval and its own exponential backoff (5s doubling to a 600s cap, ±20%
+jitter). A source that hangs, 500s, or serves garbage affects nothing but its own
+task and its own `/health` row. Start times are staggered by a hash of the source
+id so two dozen sources do not fire in lockstep.
+
+**Permanent vs transient failures.** A 401, 403 or 410 means operator action is
+needed — a missing token, a withdrawn endpoint, a blocked IP — so retrying every
+30 seconds just buries the one error worth reading. Those are logged at `error`
+once and drop straight to the maximum backoff; everything else (timeouts, 5xx,
+429) keeps retrying on the normal curve.
 
 **Hot reload.** All three config files are re-read on change
 (`config_reload_secs`, default 5s). A supervisor reconciles running tasks
 against config every `reconcile_secs`, so adding, removing, retiering or
-disabling a feed takes effect without a restart. A config file that fails to
+disabling any source takes effect without a restart. A config file that fails to
 parse is logged and ignored — the running config is never replaced with a broken
 one.
 
@@ -98,7 +112,7 @@ As specified, plus two additive fields:
 | `ts_ingested` | ours |
 | `source` | adapter id of the **first** source to report it |
 | `title`, `canonical_url`, `raw_text` | `raw_text` is HTML-stripped |
-| `topics`, `tickers` | from `topics.toml` / `tickers.toml` plus the feed's declared topics |
+| `topics`, `tickers` | from `topics.toml` / `tickers.toml` plus the source's declared topics |
 | `score` | 0.0–1.0 |
 | `alerted` | `score >= scoring.threshold` |
 | **`sources`** | *added* — every source that reported this story, with its own URL and timestamps. This is where "the same story from three wires" lands. |
@@ -215,6 +229,20 @@ Three files in `config/`, all hot-reloaded.
 Per feed: `id` (unique, keys health and dedup state), `url`, `tier`, `topics`,
 `enabled`, optional `poll_interval_secs`, optional `headers` table.
 
+Per `[[truthsocial]]` block:
+
+| key | default | |
+|---|---|---|
+| `id` | — | Unique across **all** source kinds; ids key health rows and task identity. |
+| `account` | — | Handle without the `@`. |
+| `base_url` | `https://truthsocial.com` | |
+| `account_id` | unset | Pin it after the first successful probe to skip the lookup call on every restart. |
+| `bearer_token_env` | unset | **Name of an env var**, not the token. Naming a variable that is unset is a hard error, not a silent fallback to anonymous. |
+| `exclude_replies` | true | Enforced locally as well as via the query param, since some implementations ignore it. |
+| `include_reblogs` | true | A re-truth is surfaced with the *boosted* post's text and permalink. |
+| `limit` | 40 | Clamped to the API's 1–40 range. |
+| `tier`, `topics`, `poll_interval_secs`, `enabled` | | Same meaning as for feeds. |
+
 ### `tickers.toml`
 
 ```toml
@@ -237,9 +265,10 @@ adapter 2 ships here already, so it tags any source that mentions it.
 
 ---
 
-## The feed list, and why
+## The source list, and why
 
-23 feeds, weighted heavily toward primary sources. Latency notes are expected
+24 sources: 23 RSS feeds weighted heavily toward primary sources, plus one Truth
+Social account (see [Truth Social](#truth-social-adapter-3)). Latency notes are expected
 publication → feed-visible delay; `/health` reports what is actually observed.
 
 **Company newsrooms (tier 1)** — `nvidia-newsroom`, `apple-newsroom`,
@@ -294,8 +323,10 @@ with this one.
 
 ```
 src/
-  adapters/mod.rs   Adapter trait + supervisor (spawn, reconcile, backoff)
+  adapters/mod.rs   Adapter trait, PollError, supervisor (spawn, reconcile, backoff)
   adapters/rss.rs   Adapter 1: RSS/Atom with conditional GET
+  adapters/truthsocial.rs
+                    Adapter 3: one account over the Mastodon-compatible API
   pipeline.rs       resolve → dedup → tag → score → persist → publish
   dedup.rs          three-tier index over a rolling window
   normalize.rs      URL canonicalization, title normalization, HTML stripping
@@ -305,40 +336,73 @@ src/
   bus.rs            SSE broadcast + /recent ring
   health.rs         per-adapter health + latency percentiles
   http.rs           /stream /recent /health
-  probe.rs          feed-list verification
+  probe.rs          source-list verification, both kinds
   service.rs        process wiring
-tests/ingestion.rs  end-to-end over real HTTP against a local server
+tests/ingestion.rs  adapter 1 end-to-end over real HTTP against a local server
+tests/truthsocial.rs
+                    adapter 3 against a local server speaking the Mastodon shape
 ```
 
-47 tests. The service itself never manufactures an event: test fixtures live in
-`tests/` and are unreachable from `just run`. If the feeds are down you get an
+69 tests. The service itself never manufactures an event: test fixtures live in
+`tests/` and are unreachable from `just run`. If the sources are down you get an
 empty stream and a `degraded` health report, not fake data.
 
 ---
 
-## Next: adapters 2 and 3
+## Truth Social (adapter 3)
 
-**Adapter 2 — Hormuz / shipping disruption.** The keyword set is already in
-`config/topics.toml` under `hormuz` and is live for every source. What is
-missing is the broad wire/geopolitics feeds to run it against, and a filter
-adapter that only emits items matching the keyword set. It slots in behind the
-existing `Adapter` trait.
+Built against the **Mastodon-compatible API** — the option with the best
+reliability and the cleanest terms position of the three. Truth Social is a
+Mastodon fork, so it exposes the standard endpoints:
 
-**Adapter 3 — Truth Social.** Needs a decision from you before any code. There
-is no public API, and the options differ sharply in reliability and legal
-exposure:
+```
+GET /api/v1/accounts/lookup?acct=<account>   -> the account, for its stable id
+GET /api/v1/accounts/<id>/statuses           -> the posts
+```
 
-| option | reliability | ToS / legal |
-|---|---|---|
-| **Mastodon-compatible API** — the platform is a Mastodon fork; `/api/v1/accounts/:id/statuses` may be reachable with an app token | Good if open. Stable, documented shape. Could be closed off without notice. | Cleanest. Using a documented API within its terms. Still subject to their ToS on automated access. |
-| **RSS via a third-party bridge/mirror** | Poor. Bridges break, silently stall, and add unbounded latency — bad for a 30s target. | Shifts the ToS question to the bridge operator, and you inherit their uptime and their trust. |
-| **Scraping the web app** | Fragile. Breaks on markup changes; likely to hit Cloudflare. | Worst. Almost certainly against ToS; risks IP blocking; anti-circumvention exposure if it defeats access controls. |
+The account id is resolved once and cached for the life of the process; pin
+`account_id` in config to skip even that. Polling is incremental via `since_id`.
 
-My recommendation is to attempt the Mastodon-compatible API and, if it is
-closed, **not** to substitute scraping — take the gap instead. I have not
-probed any of these endpoints, since I could not reach them from here and would
-not want to guess at their current state.
+**What is not known.** The endpoint was unreachable from the build environment,
+so whether it still answers anonymously, wants a bearer token, or has been
+withdrawn is unverified. `just probe` settles it: it runs both calls and reports
+which one failed and why, distinguishing "needs a token" from "token rejected"
+from "endpoint not found".
 
-Whichever you pick, it goes behind the same `Adapter` trait, is configured as
-its own entry with its own poll interval and tier, and can be disabled with
-`enabled = false` without touching anything else.
+If it wants a token, put the token in an environment variable and name that
+variable via `bearer_token_env`. The token never goes in the config file.
+
+Behaviour worth knowing:
+
+- **Posts have no headline**, so one is derived from the first 180 characters of
+  the text, cut at a word boundary. Full text lands in `raw_text`, which is what
+  ticker and topic matching read.
+- **A post with no readable text is skipped**, not given a placeholder. Media-only
+  posts fall back to the attachment's alt text when there is one.
+- **Re-truths** surface the boosted post's content and link to the original.
+  Set `include_reblogs = false` to drop them.
+- **Replies** are excluded by default.
+- **No static topics** on this source, deliberately. The account posts about
+  everything, so tagging every post with a topic would lift the whole stream's
+  score. Keyword matching decides per post instead: an untagged post scores 0.45
+  and is stored silently, while one naming a mapped company or a policy keyword
+  clears the threshold and alerts.
+
+**The other two options, and why not.** A third-party RSS bridge stalls silently
+and adds unbounded latency, which is fatal against a 30-second target, and it
+moves the terms question onto an operator you have to trust. Scraping the web app
+is fragile, near-certainly against the terms, and risks IP blocking. If the API
+turns out to be closed, my recommendation is to take the gap rather than
+substitute either — the adapter can be disabled with `enabled = false` without
+touching anything else.
+
+---
+
+## Next: adapter 2
+
+**Hormuz / shipping disruption.** The keyword set already ships in
+`config/topics.toml` under `hormuz` and is live for every source, so any feed
+mentioning it is tagged today. What is missing is the broad wire/geopolitics
+feeds to run it against, plus a filter adapter that only emits items matching the
+keyword set — it slots in behind the same `Adapter` trait as the other two, which
+is now proven to hold a second, quite different source kind.

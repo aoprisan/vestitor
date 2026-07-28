@@ -1,18 +1,20 @@
-//! `vestitor probe` — fetch every configured feed once and report what actually
-//! works.
+//! `vestitor probe` — fetch every configured source once and report what
+//! actually works.
 //!
 //! Feed URLs rot constantly: newsrooms migrate platforms, IR sites drop their
-//! RSS, and some hosts block datacenter IPs outright. This is how a feed list
-//! gets verified from the machine that will actually be polling it, rather than
-//! assumed.
+//! RSS, some hosts block datacenter IPs, and an API that was open last month may
+//! want a token today. This is how a source list gets verified from the machine
+//! that will actually be polling it, rather than assumed.
 
-use crate::config::Config;
+use crate::adapters::{SourceSpec, source_specs};
+use crate::config::{Config, FeedConfig, TruthSocialConfig};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use std::time::{Duration, Instant};
 
 struct ProbeResult {
     id: String,
+    kind: &'static str,
     enabled: bool,
     tier: u8,
     outcome: Outcome,
@@ -23,7 +25,7 @@ enum Outcome {
     Ok {
         items: usize,
         newest_age_mins: Option<i64>,
-        feed_title: String,
+        detail: String,
     },
     Failed(String),
 }
@@ -35,15 +37,13 @@ impl Outcome {
 }
 
 pub async fn run(cfg: &Config, include_disabled: bool) -> Result<()> {
-    let feeds: Vec<_> = cfg
-        .feeds
-        .iter()
-        .filter(|f| include_disabled || f.enabled)
-        .cloned()
+    let sources: Vec<SourceSpec> = source_specs(cfg)
+        .into_iter()
+        .filter(|s| include_disabled || s.enabled())
         .collect();
 
-    if feeds.is_empty() {
-        println!("no feeds configured (use --all to include disabled feeds)");
+    if sources.is_empty() {
+        println!("no sources configured (use --all to include disabled ones)");
         return Ok(());
     }
 
@@ -55,21 +55,29 @@ pub async fn run(cfg: &Config, include_disabled: bool) -> Result<()> {
         .context("building http client")?;
 
     println!(
-        "probing {} feed(s) as {:?}\n",
-        feeds.len(),
+        "probing {} source(s) as {:?}\n",
+        sources.len(),
         cfg.ingest.user_agent
     );
 
     let mut handles = Vec::new();
-    for feed in feeds {
+    for spec in sources {
         let client = client.clone();
         handles.push(tokio::spawn(async move {
             let started = Instant::now();
-            let outcome = probe_one(&client, &feed).await;
+            let (kind, tier, outcome) = match &spec {
+                SourceSpec::Rss(feed) => ("rss", feed.tier, probe_feed(&client, feed).await),
+                SourceSpec::TruthSocial(account) => (
+                    "truth",
+                    account.tier,
+                    probe_truthsocial(&client, account).await,
+                ),
+            };
             ProbeResult {
-                id: feed.id.clone(),
-                enabled: feed.enabled,
-                tier: feed.tier,
+                id: spec.id().to_string(),
+                kind,
+                enabled: spec.enabled(),
+                tier,
                 outcome,
                 elapsed: started.elapsed(),
             }
@@ -85,10 +93,10 @@ pub async fn run(cfg: &Config, include_disabled: bool) -> Result<()> {
     }
     results.sort_by(|a, b| a.id.cmp(&b.id));
 
-    let width = results.iter().map(|r| r.id.len()).max().unwrap_or(4).max(4);
+    let width = results.iter().map(|r| r.id.len()).max().unwrap_or(6).max(6);
     println!(
-        "{:<width$}  {:>4}  {:>6}  {:>7}  RESULT",
-        "FEED", "TIER", "MS", "ITEMS"
+        "{:<width$}  {:<5}  {:>4}  {:>6}  {:>5}  RESULT",
+        "SOURCE", "KIND", "TIER", "MS", "ITEMS"
     );
 
     let mut failures = Vec::new();
@@ -98,21 +106,21 @@ pub async fn run(cfg: &Config, include_disabled: bool) -> Result<()> {
             Outcome::Ok {
                 items,
                 newest_age_mins,
-                feed_title,
+                detail,
             } => {
                 let age = match newest_age_mins {
                     Some(mins) => format!("newest {}", human_age(*mins)),
                     None => "no timestamps".to_string(),
                 };
                 println!(
-                    "{:<width$}  {:>4}  {:>6}  {:>7}  ok  {age}  [{feed_title}]",
-                    result.id, result.tier, ms, items
+                    "{:<width$}  {:<5}  {:>4}  {:>6}  {:>5}  ok  {age}  [{detail}]",
+                    result.id, result.kind, result.tier, ms, items
                 );
             }
             Outcome::Failed(err) => {
                 println!(
-                    "{:<width$}  {:>4}  {:>6}  {:>7}  FAIL  {err}",
-                    result.id, result.tier, ms, "-"
+                    "{:<width$}  {:<5}  {:>4}  {:>6}  {:>5}  FAIL  {err}",
+                    result.id, result.kind, result.tier, ms, "-"
                 );
                 if result.enabled {
                     failures.push(result.id.as_str());
@@ -122,11 +130,11 @@ pub async fn run(cfg: &Config, include_disabled: bool) -> Result<()> {
     }
 
     let ok = results.iter().filter(|r| r.outcome.is_ok()).count();
-    println!("\n{ok}/{} feed(s) reachable and parseable", results.len());
+    println!("\n{ok}/{} source(s) reachable and parseable", results.len());
 
     if !failures.is_empty() {
         println!(
-            "{} enabled feed(s) failed: {}",
+            "{} enabled source(s) failed: {}",
             failures.len(),
             failures.join(", ")
         );
@@ -138,7 +146,7 @@ pub async fn run(cfg: &Config, include_disabled: bool) -> Result<()> {
 }
 
 /// reqwest's Display stops at the top layer ("error sending request"), which
-/// hides whether a feed failed on DNS, TLS, a proxy denial or a timeout. On a
+/// hides whether a source failed on DNS, TLS, a proxy denial or a timeout. On a
 /// VPS that distinction is the whole diagnosis, so walk the source chain.
 fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     let mut parts = vec![err.to_string()];
@@ -153,7 +161,7 @@ fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     parts.join(": ")
 }
 
-async fn probe_one(client: &reqwest::Client, feed: &crate::config::FeedConfig) -> Outcome {
+async fn probe_feed(client: &reqwest::Client, feed: &FeedConfig) -> Outcome {
     let mut request = client.get(&feed.url).header(
         reqwest::header::ACCEPT,
         "application/atom+xml, application/rss+xml, application/xml;q=0.9, */*;q=0.8",
@@ -188,13 +196,115 @@ async fn probe_one(client: &reqwest::Client, feed: &crate::config::FeedConfig) -
             Outcome::Ok {
                 items: parsed.entries.len(),
                 newest_age_mins: newest,
-                feed_title: parsed
+                detail: parsed
                     .title
                     .map(|t| t.content)
                     .unwrap_or_else(|| "untitled".to_string()),
             }
         }
         Err(err) => Outcome::Failed(format!("parse error ({} bytes): {err}", body.len())),
+    }
+}
+
+/// Exercises both calls the adapter makes — account lookup then statuses — so a
+/// failure points at the specific step that broke.
+async fn probe_truthsocial(client: &reqwest::Client, account: &TruthSocialConfig) -> Outcome {
+    let base = account.base_url.trim_end_matches('/');
+
+    let token = match &account.bearer_token_env {
+        None => None,
+        Some(name) => match std::env::var(name) {
+            Ok(value) if !value.trim().is_empty() => Some(value),
+            _ => {
+                return Outcome::Failed(format!(
+                    "bearer_token_env = {name:?} is set in config but that environment variable \
+                     is empty or missing"
+                ));
+            }
+        },
+    };
+    let authed = |b: reqwest::RequestBuilder| match &token {
+        Some(t) => b.bearer_auth(t),
+        None => b,
+    };
+
+    let account_id = match &account.account_id {
+        Some(id) => id.clone(),
+        None => {
+            let url = format!("{base}/api/v1/accounts/lookup");
+            let response = match authed(
+                client
+                    .get(&url)
+                    .query(&[("acct", account.account.as_str())]),
+            )
+            .send()
+            .await
+            {
+                Ok(r) => r,
+                Err(err) => return Outcome::Failed(format!("lookup: {}", error_chain(&err))),
+            };
+            if !response.status().is_success() {
+                return Outcome::Failed(format!(
+                    "lookup: HTTP {}{}",
+                    response.status(),
+                    auth_hint(response.status(), token.is_some())
+                ));
+            }
+            match response.json::<serde_json::Value>().await {
+                Ok(value) => match value.get("id").and_then(|v| v.as_str()) {
+                    Some(id) => id.to_string(),
+                    None => return Outcome::Failed("lookup: response has no account id".into()),
+                },
+                Err(err) => return Outcome::Failed(format!("lookup: {}", error_chain(&err))),
+            }
+        }
+    };
+
+    let url = format!("{base}/api/v1/accounts/{account_id}/statuses");
+    let response = match authed(client.get(&url).query(&[
+        ("limit", account.limit.clamp(1, 40).to_string()),
+        ("exclude_replies", account.exclude_replies.to_string()),
+    ]))
+    .send()
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => return Outcome::Failed(format!("statuses: {}", error_chain(&err))),
+    };
+    let status = response.status();
+    if !status.is_success() {
+        return Outcome::Failed(format!(
+            "statuses: HTTP {status}{}",
+            auth_hint(status, token.is_some())
+        ));
+    }
+
+    let statuses: Vec<serde_json::Value> = match response.json().await {
+        Ok(v) => v,
+        Err(err) => return Outcome::Failed(format!("statuses: {}", error_chain(&err))),
+    };
+
+    let newest = statuses
+        .iter()
+        .filter_map(|s| s.get("created_at").and_then(|v| v.as_str()))
+        .filter_map(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .map(|ts| ts.with_timezone(&Utc))
+        .max()
+        .map(|ts| Utc::now().signed_duration_since(ts).num_minutes());
+
+    Outcome::Ok {
+        items: statuses.len(),
+        newest_age_mins: newest,
+        detail: format!("@{} id={account_id}", account.account),
+    }
+}
+
+fn auth_hint(status: reqwest::StatusCode, had_token: bool) -> &'static str {
+    match (status.as_u16(), had_token) {
+        (401 | 403, false) => " — needs a bearer token; set bearer_token_env",
+        (401 | 403, true) => " — the supplied bearer token was rejected",
+        (404, _) => " — endpoint not found; the API may have been withdrawn",
+        _ => "",
     }
 }
 
@@ -217,5 +327,14 @@ mod tests {
         assert_eq!(human_age(90), "1h ago");
         assert_eq!(human_age(60 * 24 * 3), "3d ago");
         assert_eq!(human_age(-2), "in the future");
+    }
+
+    #[test]
+    fn auth_hints_distinguish_missing_from_rejected_credentials() {
+        use reqwest::StatusCode;
+        assert!(auth_hint(StatusCode::UNAUTHORIZED, false).contains("set bearer_token_env"));
+        assert!(auth_hint(StatusCode::FORBIDDEN, true).contains("rejected"));
+        assert!(auth_hint(StatusCode::NOT_FOUND, false).contains("withdrawn"));
+        assert_eq!(auth_hint(StatusCode::BAD_GATEWAY, false), "");
     }
 }

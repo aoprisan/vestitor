@@ -77,7 +77,12 @@ async fn health(State(state): State<AppState>) -> axum::Json<serde_json::Value> 
     let (p50, p95, samples) = state.health.overall_latency();
     let cfg = state.cfg.load();
 
-    let configured = cfg.feeds.iter().filter(|f| f.enabled).count();
+    // Counted across every source kind, not just RSS feeds — otherwise this
+    // silently under-reports whenever a non-feed adapter is configured.
+    let configured = crate::adapters::source_specs(&cfg)
+        .iter()
+        .filter(|s| s.enabled())
+        .count();
     // "Never succeeded" and "failing right now" are both degraded; a source that
     // has silently stopped delivering is the failure mode that matters here.
     let unhealthy: Vec<&str> = adapters

@@ -262,3 +262,41 @@ poll_interval_secs = 120
 # latency: minutes to hours. Analysis, not news — tier 3 so it scores low on its
 # own and mostly serves to corroborate a story already seen from a primary
 # source. Included as the worked example of how tiering suppresses commentary.
+
+
+# ---------------------------------------------------------------------------
+# Truth Social (adapter 3)
+#
+# Read through the Mastodon-compatible API the platform is built on:
+#   GET /api/v1/accounts/lookup?acct=<account>
+#   GET /api/v1/accounts/<id>/statuses
+#
+# This was NOT reachable from the build environment, so whether it still serves
+# anonymously, wants a bearer token, or has been closed is unverified. Run
+# `just probe` — it exercises both calls and tells you which step fails and why.
+#
+# If it needs a token: put the token in an environment variable and name that
+# variable below. The token never goes in this file.
+#     bearer_token_env = "TRUTHSOCIAL_TOKEN"
+#
+# Auth failures (401/403) and 410 are treated as permanent: the adapter logs the
+# cause once and drops to the maximum backoff instead of retrying every 20s.
+# ---------------------------------------------------------------------------
+
+[[truthsocial]]
+id = "truthsocial-realdonaldtrump"
+account = "realDonaldTrump"
+base_url = "https://truthsocial.com"
+tier = 1
+# Deliberately no static topics. This account posts about everything, so tagging
+# every post with a topic would lift the whole stream's score. Keyword matching
+# in topics.toml decides per post instead: an untagged post scores 0.45 and is
+# stored silently, while one naming a mapped company or a policy keyword clears
+# the threshold and alerts.
+topics = []
+poll_interval_secs = 20
+exclude_replies = true
+include_reblogs = true
+limit = 40
+# Set after the first successful probe to skip the lookup call on every restart:
+# account_id = "..."

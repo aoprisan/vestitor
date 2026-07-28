@@ -2,34 +2,127 @@
 //! source.
 //!
 //! Isolation is the whole point: a task owns its own poll interval, its own
-//! backoff, and its own errors. A feed that starts 500ing, hangs, or serves
-//! garbage XML affects nothing but its own task and its own /health row.
+//! backoff, and its own errors. A source that starts 500ing, hangs, or serves
+//! garbage affects nothing but its own task and its own /health row.
 
 pub mod rss;
+pub mod truthsocial;
 
-use crate::config::{Config, ConfigHandle, FeedConfig};
+use crate::config::{Config, ConfigHandle, FeedConfig, TruthSocialConfig};
 use crate::event::RawItem;
 use crate::health::HealthRegistry;
 use crate::pipeline::Pipeline;
-use anyhow::Result;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::task::JoinHandle;
 
+/// A failed poll, and whether retrying could ever help.
+///
+/// The distinction matters operationally: a bad token or a withdrawn endpoint
+/// retried every 30 seconds looks exactly like a flapping network, and buries
+/// the one error the operator actually needs to read.
+#[derive(Debug)]
+pub struct PollError {
+    pub error: anyhow::Error,
+    pub permanent: bool,
+}
+
+impl<E: Into<anyhow::Error>> From<E> for PollError {
+    fn from(error: E) -> Self {
+        Self {
+            error: error.into(),
+            permanent: false,
+        }
+    }
+}
+
+/// Mark an error as needing operator action rather than another retry.
+pub fn permanent(error: anyhow::Error) -> PollError {
+    PollError {
+        error,
+        permanent: true,
+    }
+}
+
 #[async_trait]
 pub trait Adapter: Send + Sync {
     fn id(&self) -> &str;
     /// Fetch and parse. No scoring, no dedup, no persistence — the pipeline owns
     /// all of that so every source is treated identically.
-    async fn poll(&self, client: &reqwest::Client, cfg: &Config) -> Result<Vec<RawItem>>;
+    async fn poll(&self, client: &reqwest::Client, cfg: &Config)
+    -> Result<Vec<RawItem>, PollError>;
+}
+
+/// A configured source, whatever its kind. Compared by value so the supervisor
+/// can tell a reconfigured source from an unchanged one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SourceSpec {
+    Rss(FeedConfig),
+    TruthSocial(TruthSocialConfig),
+}
+
+impl SourceSpec {
+    pub fn id(&self) -> &str {
+        match self {
+            SourceSpec::Rss(f) => &f.id,
+            SourceSpec::TruthSocial(t) => &t.id,
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        match self {
+            SourceSpec::Rss(f) => f.enabled,
+            SourceSpec::TruthSocial(t) => t.enabled,
+        }
+    }
+
+    pub fn kind(&self) -> SourceKind {
+        match self {
+            SourceSpec::Rss(_) => SourceKind::Rss,
+            SourceSpec::TruthSocial(_) => SourceKind::TruthSocial,
+        }
+    }
+
+    /// Human-readable target, for logs and the probe table.
+    pub fn target(&self) -> String {
+        match self {
+            SourceSpec::Rss(f) => f.url.clone(),
+            SourceSpec::TruthSocial(t) => format!("{}/@{}", t.base_url, t.account),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    Rss,
+    TruthSocial,
+}
+
+impl SourceKind {
+    fn build(self, id: String) -> Box<dyn Adapter> {
+        match self {
+            SourceKind::Rss => Box::new(rss::RssAdapter::new(id)),
+            SourceKind::TruthSocial => Box::new(truthsocial::TruthSocialAdapter::new(id)),
+        }
+    }
+}
+
+/// Every configured source, in a stable order, regardless of kind.
+pub fn source_specs(cfg: &Config) -> Vec<SourceSpec> {
+    cfg.feeds
+        .iter()
+        .cloned()
+        .map(SourceSpec::Rss)
+        .chain(cfg.truthsocial.iter().cloned().map(SourceSpec::TruthSocial))
+        .collect()
 }
 
 struct Running {
     handle: JoinHandle<()>,
     /// The config this task was started with; a change means restart it.
-    feed: FeedConfig,
+    spec: SourceSpec,
 }
 
 pub struct Supervisor {
@@ -56,59 +149,49 @@ impl Supervisor {
         }
     }
 
-    /// Bring running tasks in line with config: start added feeds, stop removed
+    /// Bring running tasks in line with config: start added sources, stop removed
     /// or disabled ones, restart changed ones. Called on a timer, so editing
-    /// vestitor.toml adds or drops a feed without a process restart.
+    /// vestitor.toml adds or drops a source without a process restart.
     pub fn reconcile(&mut self) {
         let cfg = self.cfg.load_full();
-        let desired: HashMap<&str, &FeedConfig> = cfg
-            .feeds
-            .iter()
-            .filter(|f| f.enabled)
-            .map(|f| (f.id.as_str(), f))
+        let desired: HashMap<String, SourceSpec> = source_specs(&cfg)
+            .into_iter()
+            .filter(|s| s.enabled())
+            .map(|s| (s.id().to_string(), s))
             .collect();
 
         let stale: Vec<String> = self
             .tasks
             .iter()
-            .filter(|(id, running)| {
-                desired
-                    .get(id.as_str())
-                    .is_none_or(|feed| **feed != running.feed)
-            })
+            .filter(|(id, running)| desired.get(*id).is_none_or(|spec| *spec != running.spec))
             .map(|(id, _)| id.clone())
             .collect();
 
         for id in stale {
             if let Some(running) = self.tasks.remove(&id) {
                 running.handle.abort();
-                tracing::info!(adapter = %id, "stopping adapter (removed or reconfigured)");
+                tracing::info!(source = %id, "stopping source (removed or reconfigured)");
             }
-            // Health history is dropped with the task; a reconfigured feed is
-            // effectively a new source and its old error counts would mislead.
+            // Health history is dropped with the task; a reconfigured source is
+            // effectively a new one and its old error counts would mislead.
             self.health.forget(&id);
         }
 
-        for (id, feed) in desired {
-            if self.tasks.contains_key(id) {
+        for (id, spec) in desired {
+            if self.tasks.contains_key(&id) {
                 continue;
             }
-            tracing::info!(adapter = %id, url = %feed.url, "starting adapter");
-            self.health.register(id);
-            let handle = tokio::spawn(run_feed(
-                feed.id.clone(),
+            tracing::info!(source = %id, target = %spec.target(), "starting source");
+            self.health.register(&id);
+            let handle = tokio::spawn(run_source(
+                id.clone(),
+                spec.kind(),
                 self.cfg.clone(),
                 self.pipeline.clone(),
                 self.health.clone(),
                 self.client.clone(),
             ));
-            self.tasks.insert(
-                id.to_string(),
-                Running {
-                    handle,
-                    feed: feed.clone(),
-                },
-            );
+            self.tasks.insert(id, Running { handle, spec });
         }
     }
 
@@ -117,47 +200,49 @@ impl Supervisor {
     }
 }
 
-/// One feed's independent lifecycle.
-async fn run_feed(
-    feed_id: String,
+/// One source's independent lifecycle.
+async fn run_source(
+    id: String,
+    kind: SourceKind,
     cfg: ConfigHandle,
     pipeline: Arc<Pipeline>,
     health: Arc<HealthRegistry>,
     client: reqwest::Client,
 ) {
-    let adapter = rss::RssAdapter::new(feed_id.clone());
+    // Built once and kept for the life of the task: adapters hold per-source
+    // state (conditional-GET validators, account ids, status cursors).
+    let adapter = kind.build(id.clone());
 
-    // Spread startup across the poll interval so twenty feeds do not all fire in
-    // the same instant on boot and then stay in lockstep forever.
-    let stagger = stagger_offset(&feed_id, cfg.load().ingest.default_poll_interval_secs);
+    // Spread startup across the poll interval so twenty sources do not all fire
+    // in the same instant on boot and then stay in lockstep forever.
+    let stagger = stagger_offset(&id, cfg.load().ingest.default_poll_interval_secs);
     tracing::debug!(
-        adapter = adapter.id(),
+        source = adapter.id(),
         stagger_ms = stagger.as_millis(),
-        "adapter task started"
+        "source task started"
     );
     tokio::time::sleep(stagger).await;
 
     loop {
         let snapshot = cfg.load_full();
-        let Some(feed) = snapshot.feed(&feed_id).cloned() else {
-            tracing::info!(adapter = %feed_id, "feed removed from config, task exiting");
+        let Some(meta) = snapshot.source_meta(&id) else {
+            tracing::info!(source = %id, "source removed from config, task exiting");
             return;
         };
-        if !feed.enabled {
-            tracing::info!(adapter = %feed_id, "feed disabled, task exiting");
+        if !meta.enabled {
+            tracing::info!(source = %id, "source disabled, task exiting");
             return;
         }
 
+        let mut permanent_failure = false;
         match adapter.poll(&client, &snapshot).await {
             Ok(items) => {
                 let count = items.len();
-                health.record_success(&feed_id, count);
-                let outcome = pipeline
-                    .ingest(&feed_id, feed.tier, &feed.topics, items)
-                    .await;
+                health.record_success(&id, count);
+                let outcome = pipeline.ingest(&id, meta.tier, &meta.topics, items).await;
                 if outcome.new > 0 || outcome.merged > 0 {
                     tracing::info!(
-                        adapter = %feed_id,
+                        source = %id,
                         items = count,
                         new = outcome.new,
                         merged = outcome.merged,
@@ -165,18 +250,31 @@ async fn run_feed(
                         "poll complete"
                     );
                 } else {
-                    tracing::debug!(adapter = %feed_id, items = count, "poll complete, nothing new");
+                    tracing::debug!(source = %id, items = count, "poll complete, nothing new");
                 }
             }
             Err(err) => {
-                health.record_error(&feed_id, &format!("{err:#}"));
-                tracing::warn!(adapter = %feed_id, error = %format!("{err:#}"), "poll failed");
+                permanent_failure = err.permanent;
+                let message = format!("{:#}", err.error);
+                health.record_error(&id, &message);
+                if permanent_failure {
+                    // Logged at error, not warn: this one will not fix itself.
+                    tracing::error!(
+                        source = %id,
+                        error = %message,
+                        "poll failed permanently, backing off to the maximum interval until config changes"
+                    );
+                } else {
+                    tracing::warn!(source = %id, error = %message, "poll failed");
+                }
             }
         }
 
-        let failures = health.consecutive_failures(&feed_id);
-        let delay = if failures == 0 {
-            snapshot.poll_interval(&feed)
+        let failures = health.consecutive_failures(&id);
+        let delay = if permanent_failure {
+            Duration::from_secs(snapshot.backoff.max_secs.max(1))
+        } else if failures == 0 {
+            meta.poll_interval
         } else {
             backoff_delay(failures, &snapshot)
         };
@@ -196,7 +294,7 @@ fn backoff_delay(consecutive_failures: u32, cfg: &Config) -> Duration {
     Duration::from_secs(secs.max(1))
 }
 
-/// +/-20% so feeds that fail together do not retry together forever.
+/// +/-20% so sources that fail together do not retry together forever.
 fn jitter(base: Duration) -> Duration {
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -241,7 +339,7 @@ mod tests {
                 token_jaccard: 0.75,
             },
             scoring: ScoringConfig {
-                threshold: 0.6,
+                threshold: 0.62,
                 weights: ScoringWeights {
                     source_tier: 0.3,
                     topic_match: 0.2,
@@ -256,6 +354,7 @@ mod tests {
                 max_secs: 600,
             },
             feeds: vec![],
+            truthsocial: vec![],
             tickers: Default::default(),
             topics: Default::default(),
         }
@@ -297,5 +396,69 @@ mod tests {
             stagger_offset("nvidia-ir", 30),
             stagger_offset("apple-newsroom", 30)
         );
+    }
+
+    #[test]
+    fn errors_default_to_transient_and_are_marked_permanent_explicitly() {
+        let transient = PollError::from(anyhow::anyhow!("connection reset"));
+        assert!(!transient.permanent);
+        assert!(permanent(anyhow::anyhow!("bad token")).permanent);
+    }
+
+    fn truth(id: &str, account: &str) -> TruthSocialConfig {
+        TruthSocialConfig {
+            id: id.into(),
+            account: account.into(),
+            base_url: "https://truthsocial.com".into(),
+            account_id: None,
+            tier: 1,
+            topics: vec![],
+            poll_interval_secs: None,
+            enabled: true,
+            bearer_token_env: None,
+            exclude_replies: true,
+            include_reblogs: true,
+            limit: 40,
+        }
+    }
+
+    #[test]
+    fn source_specs_cover_every_kind_and_expose_a_uniform_identity() {
+        let mut c = cfg();
+        c.feeds.push(FeedConfig {
+            id: "nvidia".into(),
+            url: "https://example.com/rss".into(),
+            tier: 1,
+            topics: vec![],
+            poll_interval_secs: None,
+            enabled: true,
+            headers: Default::default(),
+        });
+        c.truthsocial.push(truth("truth-acct", "someone"));
+
+        let specs = source_specs(&c);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].kind(), SourceKind::Rss);
+        assert_eq!(specs[1].kind(), SourceKind::TruthSocial);
+        assert_eq!(specs[1].id(), "truth-acct");
+        assert_eq!(specs[1].target(), "https://truthsocial.com/@someone");
+    }
+
+    #[test]
+    fn source_meta_is_kind_agnostic() {
+        let mut c = cfg();
+        c.truthsocial.push(TruthSocialConfig {
+            poll_interval_secs: Some(15),
+            tier: 1,
+            topics: vec!["politics".into()],
+            ..truth("truth-acct", "someone")
+        });
+
+        let meta = c.source_meta("truth-acct").unwrap();
+        assert_eq!(meta.tier, 1);
+        assert_eq!(meta.poll_interval, Duration::from_secs(15));
+        assert!(meta.enabled);
+        assert_eq!(meta.topics, vec!["politics".to_string()]);
+        assert!(c.source_meta("nope").is_none());
     }
 }

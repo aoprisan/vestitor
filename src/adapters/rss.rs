@@ -4,11 +4,11 @@
 //! changed costs a 304 instead of a full body. That is what makes a 30-second
 //! poll interval polite enough to run against primary newsrooms all day.
 
-use super::Adapter;
+use super::{Adapter, PollError, permanent};
 use crate::config::Config;
 use crate::event::RawItem;
 use crate::normalize::html_to_text;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
 use std::sync::Mutex;
@@ -44,10 +44,14 @@ impl Adapter for RssAdapter {
         &self.id
     }
 
-    async fn poll(&self, client: &reqwest::Client, cfg: &Config) -> Result<Vec<RawItem>> {
+    async fn poll(
+        &self,
+        client: &reqwest::Client,
+        cfg: &Config,
+    ) -> Result<Vec<RawItem>, PollError> {
         let feed = cfg
             .feed(&self.id)
-            .ok_or_else(|| anyhow!("feed {:?} is no longer in config", self.id))?;
+            .ok_or_else(|| permanent(anyhow!("feed {:?} is no longer in config", self.id)))?;
 
         let mut request = client
             .get(&feed.url)
@@ -81,7 +85,17 @@ impl Adapter for RssAdapter {
             return Ok(Vec::new());
         }
         if !status.is_success() {
-            bail!("GET {} returned HTTP {}", feed.url, status);
+            let err = anyhow!("GET {} returned HTTP {}", feed.url, status);
+            // A feed that rejects us or has been withdrawn will not recover on a
+            // retry loop; surface it once and stop hammering it.
+            return Err(match status.as_u16() {
+                401 | 403 => permanent(err.context(
+                    "the feed rejected this request — it may need credentials, a different \
+                     User-Agent, or it blocks datacenter IPs",
+                )),
+                410 => permanent(err.context("the feed is gone")),
+                _ => PollError::from(err),
+            });
         }
 
         let header = |name: reqwest::header::HeaderName| {
@@ -100,10 +114,10 @@ impl Adapter for RssAdapter {
             .await
             .with_context(|| format!("reading body of {}", feed.url))?;
         if body.len() > MAX_BODY_BYTES {
-            bail!(
+            return Err(PollError::from(anyhow!(
                 "feed body of {} bytes exceeds the {MAX_BODY_BYTES} byte limit",
                 body.len()
-            );
+            )));
         }
 
         let parsed = feed_rs::parser::parse(body.as_ref())
