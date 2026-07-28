@@ -1,0 +1,52 @@
+//! Binary entrypoint. All behaviour lives in the library; this is CLI wiring.
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use vestitor::{config, probe, service};
+
+#[derive(Parser)]
+#[command(name = "vestitor", version, about = "News alerting ingestion service")]
+struct Cli {
+    #[arg(long, default_value = "config/vestitor.toml", global = true)]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the ingestion service and HTTP surface.
+    Run,
+    /// Fetch every configured feed once and report what actually works.
+    ///
+    /// Use this to validate a feed list before trusting it: it reports HTTP
+    /// status, parse result, item count and the age of the newest entry per
+    /// feed, and exits non-zero if any enabled feed is broken.
+    Probe {
+        /// Include feeds marked `enabled = false`.
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "vestitor=info,warn".into()),
+        )
+        .init();
+
+    let paths = config::ConfigPaths::from_main(&cli.config);
+    let initial = config::load(&paths)
+        .with_context(|| format!("loading config from {}", paths.main.display()))?;
+
+    match cli.command.unwrap_or(Command::Run) {
+        Command::Run => service::run(paths, initial).await,
+        Command::Probe { all } => probe::run(&initial, all).await,
+    }
+}

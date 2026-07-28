@@ -1,0 +1,264 @@
+# Vestitor — service configuration.
+#
+# Every value here is hot-reloaded: edit and save, and the running process picks
+# it up within `config_reload_secs`. Adding, removing, retiering or disabling a
+# feed does NOT require a restart — the supervisor reconciles running adapter
+# tasks against this file on a timer.
+#
+# Verify the feed list from the machine that will poll it:  just probe
+
+[service]
+bind = "127.0.0.1:8787"
+data_dir = "./data"
+config_reload_secs = 5
+
+[ingest]
+# Feed poll cadence. The 30s target is end-to-end publication -> stream, and the
+# poll interval is only one term in it; see README "Latency".
+default_poll_interval_secs = 30
+http_timeout_secs = 15
+
+# SEC EDGAR REQUIRES a declared contact address and will 403 requests without
+# one. Put a real address here.
+user_agent = "vestitor/0.1 (+aoprisan@gmail.com)"
+
+# On startup, JSONL from this window rebuilds the dedup index, and feed entries
+# older than this are ignored. Together these make a restart quiet.
+backfill_hours = 12
+
+# Follow redirects to a story's real URL before hashing it. Only paid on the
+# first sighting of a URL, so steady-state polling costs nothing extra.
+resolve_redirects = true
+redirect_timeout_secs = 4
+
+# Ring buffer backing GET /recent.
+recent_capacity = 1000
+reconcile_secs = 10
+
+[dedup]
+window_hours = 24
+# Jaro-Winkler on normalized titles.
+title_similarity = 0.90
+# Jaccard overlap on title tokens; catches reworded or reordered headlines.
+token_jaccard = 0.75
+
+[scoring]
+# Events below this are stored but not alerted. Nothing is ever dropped.
+threshold = 0.62
+recency_halflife_mins = 45.0
+
+[scoring.weights]
+source_tier = 0.30
+topic_match = 0.20
+ticker_match = 0.25
+hard_numbers = 0.10
+recency = 0.15
+
+[backoff]
+base_secs = 5
+max_secs = 600
+
+
+# ---------------------------------------------------------------------------
+# Feeds
+#
+# tier 1 = primary (company IR/newsroom, regulator, exchange)
+# tier 2 = wire
+# tier 3 = trade press / blog
+#
+# The `latency:` note on each feed is the expected publication -> feed-visible
+# delay. They are starting estimates, not measurements — /health reports what is
+# actually observed, per adapter.
+# ---------------------------------------------------------------------------
+
+# --- Big tech: company newsrooms -------------------------------------------
+
+[[feeds]]
+id = "nvidia-newsroom"
+url = "https://nvidianews.nvidia.com/releases.xml"
+tier = 1
+topics = ["bigtech", "semis", "ai"]
+# latency: ~1-2 min. Official press release wire; the single most market-moving
+# primary source in this set.
+
+[[feeds]]
+id = "apple-newsroom"
+url = "https://www.apple.com/newsroom/rss-feed.rss"
+tier = 1
+topics = ["bigtech"]
+# latency: ~1 min. Apple posts to the newsroom and the feed simultaneously.
+
+[[feeds]]
+id = "microsoft-source"
+url = "https://news.microsoft.com/feed/"
+tier = 1
+topics = ["bigtech", "ai"]
+# latency: ~2-5 min. WordPress-backed; announcements land here before pickup.
+
+[[feeds]]
+id = "google-blog"
+url = "https://blog.google/rss/"
+tier = 1
+topics = ["bigtech", "ai"]
+# latency: ~2-5 min. Alphabet's product and policy announcements.
+
+[[feeds]]
+id = "google-deepmind"
+url = "https://deepmind.google/blog/rss.xml"
+tier = 1
+topics = ["ai"]
+# latency: minutes. Model releases; moves AI-adjacent names more than GOOGL.
+
+[[feeds]]
+id = "meta-newsroom"
+url = "https://about.fb.com/news/feed/"
+tier = 1
+topics = ["bigtech", "ai"]
+# latency: ~2-5 min.
+
+[[feeds]]
+id = "amazon-press"
+url = "https://press.aboutamazon.com/rss/news-releases.xml"
+tier = 1
+topics = ["bigtech"]
+# latency: ~1-3 min. Q4 Inc IR platform, same pipe as the official release.
+
+[[feeds]]
+id = "openai-news"
+url = "https://openai.com/news/rss.xml"
+tier = 1
+topics = ["ai"]
+# latency: minutes. Not listed, but its releases move MSFT, NVDA and the AI
+# complex, which is what we are trading.
+
+[[feeds]]
+id = "anthropic-news"
+url = "https://www.anthropic.com/rss.xml"
+tier = 1
+topics = ["ai"]
+# latency: minutes. Same rationale as OpenAI. Feed path is the least certain in
+# this list — confirm with `just probe`.
+
+# --- Semiconductors: investor relations -------------------------------------
+# Most of these run on the Q4 Inc IR platform, hence the shared URL shape. That
+# platform publishes the feed from the same event that pushes the release, so
+# the feed is not behind the newsroom page.
+
+[[feeds]]
+id = "amd-ir"
+url = "https://ir.amd.com/rss/news-releases.xml"
+tier = 1
+topics = ["semis", "ai"]
+# latency: ~1-3 min.
+
+[[feeds]]
+id = "intel-newsroom"
+url = "https://newsroom.intel.com/feed"
+tier = 1
+topics = ["semis"]
+# latency: ~2-5 min.
+
+[[feeds]]
+id = "broadcom-ir"
+url = "https://investors.broadcom.com/rss/news-releases.xml"
+tier = 1
+topics = ["semis", "ai"]
+# latency: ~1-3 min.
+
+[[feeds]]
+id = "micron-ir"
+url = "https://investors.micron.com/rss/news-releases.xml"
+tier = 1
+topics = ["semis"]
+# latency: ~1-3 min. HBM commentary is the AI-cycle read-through here.
+
+[[feeds]]
+id = "qualcomm-ir"
+url = "https://investor.qualcomm.com/rss/news-releases.xml"
+tier = 1
+topics = ["semis"]
+# latency: ~1-3 min.
+
+[[feeds]]
+id = "ti-ir"
+url = "https://investor.ti.com/rss/news-releases.xml"
+tier = 1
+topics = ["semis"]
+# latency: ~1-3 min. TI's guidance is the standard analog-cycle tell.
+
+[[feeds]]
+id = "arm-ir"
+url = "https://investors.arm.com/rss/news-releases.xml"
+tier = 1
+topics = ["semis", "ai"]
+# latency: ~1-3 min.
+
+[[feeds]]
+id = "applied-materials-ir"
+url = "https://ir.appliedmaterials.com/rss/news-releases.xml"
+tier = 1
+topics = ["semis"]
+# latency: ~1-3 min. WFE spend, and the first casualty of export-control news.
+
+[[feeds]]
+id = "lam-research-ir"
+url = "https://investor.lamresearch.com/rss/news-releases.xml"
+tier = 1
+topics = ["semis"]
+# latency: ~1-3 min.
+
+[[feeds]]
+id = "asml-news"
+url = "https://www.asml.com/en/news/all-news/rss"
+tier = 1
+topics = ["semis"]
+# latency: ~5 min. EUV monopoly; the key name for Netherlands/China policy news.
+# Non-standard feed path — confirm with `just probe`.
+
+[[feeds]]
+id = "tsmc-news"
+url = "https://pr.tsmc.com/english/rss/news"
+tier = 1
+topics = ["semis"]
+# latency: ~5-15 min, and TSMC's monthly revenue release is the scheduled event
+# that matters most. Least certain URL in this list — confirm with `just probe`.
+
+# --- Regulator and exchange -------------------------------------------------
+
+[[feeds]]
+id = "sec-8k-current"
+url = "https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=8-K&company=&dateb=&owner=include&count=100&output=atom"
+tier = 1
+topics = ["filings"]
+poll_interval_secs = 30
+# latency: ~1-3 min from acceptance during EDGAR dissemination hours.
+#
+# This is a firehose across ALL filers, not just our names — that is deliberate.
+# It is the only source in this list where we see a material 8-K before any
+# newsroom or wire carries it. The ticker map plus the scoring threshold is what
+# makes it usable: unmapped filers score low and are stored without alerting.
+# If the volume proves unhelpful, set enabled = false; nothing else depends on it.
+
+[[feeds]]
+id = "federal-register-bis"
+url = "https://www.federalregister.gov/api/v1/documents.rss?conditions%5Bagencies%5D%5B%5D=industry-and-security-bureau"
+tier = 1
+topics = ["semis", "policy"]
+poll_interval_secs = 300
+# latency: NOT intraday. Documents post at 08:45 ET on their publication date,
+# and public-inspection copies appear the prior afternoon. Included because BIS
+# is the agency that writes semiconductor export controls, so it is the primary
+# record for the single largest policy risk to this book — but treat it as
+# same-day confirmation, never as a first alert. Polled every 5 min accordingly.
+
+# --- Trade press ------------------------------------------------------------
+
+[[feeds]]
+id = "semianalysis"
+url = "https://semianalysis.com/feed/"
+tier = 3
+topics = ["semis", "ai"]
+poll_interval_secs = 120
+# latency: minutes to hours. Analysis, not news — tier 3 so it scores low on its
+# own and mostly serves to corroborate a story already seen from a primary
+# source. Included as the worked example of how tiering suppresses commentary.

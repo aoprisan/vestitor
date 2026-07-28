@@ -1,0 +1,33 @@
+[package]
+name = "vestitor"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+arc-swap = "1.9.2"
+async-trait = "0.1.91"
+axum = "0.8.9"
+chrono = "0.4.45"
+clap = { version = "4.6.4", features = ["derive"] }
+feed-rs = "2.4.0"
+futures = "0.3.33"
+hex = "0.4.3"
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "gzip", "brotli", "deflate", "charset", "http2", "system-proxy"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.11.0"
+strsim = "0.11.1"
+tokio = { version = "1.53.1", features = ["full"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+toml = "1.1.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+url = "2.5.8"
+
+[dev-dependencies]
+axum = "0.8.9"
+chrono = "0.4.45"
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "charset", "http2", "json"] }
+serde_json = "1.0.151"
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread"] }

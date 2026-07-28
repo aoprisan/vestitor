@@ -1,0 +1,55 @@
+# Keyword/entity -> ticker mapping. Edit and save; no rebuild, no restart.
+#
+# Matching is case-insensitive and word-boundary aware: "arm" matches
+# "Arm Holdings" but not "alarm". Punctuation is ignored, so "Taiwan
+# Semiconductor, Ltd." matches the alias "taiwan semiconductor".
+#
+# The ticker itself is always an implicit alias — a headline containing "NVDA"
+# tags NVDA without it being repeated below.
+#
+# Prefer specific aliases. A short generic alias ("meta", "arm") will fire on
+# unrelated text; the aliases below are chosen to avoid that.
+
+[tickers]
+
+# --- AI / semis ---
+NVDA = ["nvidia", "geforce", "jensen huang", "blackwell", "hopper gpu", "cuda", "grace hopper"]
+AMD  = ["advanced micro devices", "instinct mi300", "instinct mi325", "lisa su", "epyc", "ryzen"]
+INTC = ["intel corp", "intel corporation", "pat gelsinger", "lip-bu tan", "intel foundry", "gaudi"]
+TSM  = ["tsmc", "taiwan semiconductor", "taiwan semi"]
+AVGO = ["broadcom", "hock tan", "vmware"]
+MU   = ["micron", "micron technology"]
+QCOM = ["qualcomm", "snapdragon"]
+TXN  = ["texas instruments"]
+ARM  = ["arm holdings", "arm ltd", "arm limited"]
+AMAT = ["applied materials"]
+LRCX = ["lam research"]
+KLAC = ["kla corporation", "kla-tencor"]
+ASML = ["asml", "euv lithography", "high-na euv"]
+MRVL = ["marvell technology"]
+NXPI = ["nxp semiconductors"]
+ON   = ["onsemi", "on semiconductor"]
+SMCI = ["super micro", "supermicro"]
+DELL = ["dell technologies"]
+
+# --- Big tech ---
+AAPL = ["apple inc", "iphone", "macbook", "tim cook", "apple silicon", "vision pro"]
+MSFT = ["microsoft", "satya nadella", "azure", "copilot"]
+GOOGL = ["alphabet inc", "google", "deepmind", "gemini model", "sundar pichai", "waymo"]
+AMZN = ["amazon.com", "andy jassy", "aws", "amazon web services", "trainium"]
+META = ["meta platforms", "facebook", "instagram", "mark zuckerberg", "llama model"]
+TSLA = ["tesla inc", "tesla motors", "elon musk", "cybertruck", "full self-driving"]
+ORCL = ["oracle corporation", "safra catz"]
+CRM  = ["salesforce"]
+
+# --- Index / vol proxies ---
+# Useful when a macro or geopolitical headline has no single-name owner.
+SPX  = ["s&p 500", "sp 500", "broad market selloff"]
+NDX  = ["nasdaq 100", "nasdaq-100"]
+VIX  = ["volatility index", "vix spike"]
+
+# --- Energy and shipping (pre-wired for the Hormuz adapter) ---
+XOM  = ["exxon", "exxonmobil"]
+CVX  = ["chevron"]
+USO  = ["wti crude", "west texas intermediate"]
+BNO  = ["brent crude"]

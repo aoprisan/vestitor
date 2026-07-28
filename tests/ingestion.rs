@@ -1,0 +1,498 @@
+//! End-to-end tests for adapter 1.
+//!
+//! These drive the real RSS adapter over real HTTP against a local test server,
+//! through the real pipeline, onto real JSONL and the real axum routes. The only
+//! thing standing in for production is the feed body itself.
+//!
+//! To be explicit about a rule this project takes seriously: the *running*
+//! service never manufactures an event. These fixtures exist so the ingestion
+//! path can be proven correct offline; they are not reachable from `just run`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use vestitor::adapters::Adapter;
+use vestitor::adapters::rss::RssAdapter;
+use vestitor::bus::Bus;
+use vestitor::config::{self, Config, ConfigPaths};
+use vestitor::event::Event;
+use vestitor::health::HealthRegistry;
+use vestitor::pipeline::{Outcome, Pipeline};
+use vestitor::store::Store;
+
+/// An RSS 2.0 body with items timestamped now, so they fall inside the backfill
+/// window the way live entries would.
+fn feed_body(items: &[(&str, &str)]) -> String {
+    let now = chrono::Utc::now().to_rfc2822();
+    let entries: String = items
+        .iter()
+        .map(|(title, path)| {
+            format!(
+                r#"<item>
+                     <title>{title}</title>
+                     <link>{path}</link>
+                     <description>&lt;p&gt;Full statement from the company.&lt;/p&gt;</description>
+                     <pubDate>{now}</pubDate>
+                   </item>"#
+            )
+        })
+        .collect();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Test Newsroom</title><link>http://localhost/</link>
+{entries}
+</channel></rss>"#
+    )
+}
+
+async fn serve_feed(body: String) -> String {
+    let app = axum::Router::new().route(
+        "/feed.xml",
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                    body,
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://127.0.0.1:{}/feed.xml", addr.port())
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("vestitor-it-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    dir
+}
+
+/// Writes a real three-file configuration and loads it through the real loader,
+/// so config parsing is covered too.
+fn write_config(dir: &Path, feeds: &[(&str, &str, u8)]) -> Config {
+    let feed_blocks: String = feeds
+        .iter()
+        .map(|(id, url, tier)| {
+            format!(
+                "\n[[feeds]]\nid = \"{id}\"\nurl = \"{url}\"\ntier = {tier}\ntopics = [\"semis\"]\n"
+            )
+        })
+        .collect();
+
+    std::fs::write(
+        dir.join("config/vestitor.toml"),
+        format!(
+            r#"
+[service]
+bind = "127.0.0.1:0"
+data_dir = "{data}"
+
+[ingest]
+default_poll_interval_secs = 30
+user_agent = "vestitor-test"
+backfill_hours = 12
+resolve_redirects = false
+recent_capacity = 100
+
+[dedup]
+window_hours = 24
+title_similarity = 0.90
+token_jaccard = 0.75
+
+[scoring]
+threshold = 0.62
+recency_halflife_mins = 45.0
+
+[scoring.weights]
+source_tier = 0.30
+topic_match = 0.20
+ticker_match = 0.25
+hard_numbers = 0.10
+recency = 0.15
+
+[backoff]
+base_secs = 5
+max_secs = 600
+{feed_blocks}"#,
+            data = dir.join("data").display(),
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("config/tickers.toml"),
+        "[tickers]\nNVDA = [\"nvidia\"]\nMU = [\"micron\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("config/topics.toml"),
+        "[topics]\nsemis = [\"semiconductor\", \"hbm\"]\n",
+    )
+    .unwrap();
+
+    config::load(&ConfigPaths::from_main(dir.join("config/vestitor.toml"))).unwrap()
+}
+
+/// A client that ignores any ambient proxy environment, so the test talks to the
+/// local server directly.
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent("vestitor-test")
+        .no_proxy()
+        .build()
+        .unwrap()
+}
+
+struct Harness {
+    dir: PathBuf,
+    pipeline: Arc<Pipeline>,
+    bus: Arc<Bus>,
+    health: Arc<HealthRegistry>,
+    cfg: config::ConfigHandle,
+}
+
+impl Harness {
+    fn new(dir: PathBuf, cfg: Config) -> Self {
+        let store = Arc::new(Store::new(dir.join("data")).unwrap());
+        let bus = Arc::new(Bus::new(cfg.ingest.recent_capacity));
+        let health = Arc::new(HealthRegistry::new());
+        let cfg = config::handle(cfg);
+        let pipeline = Arc::new(Pipeline::new(
+            cfg.clone(),
+            store,
+            bus.clone(),
+            health.clone(),
+            client(),
+        ));
+        Self {
+            dir,
+            pipeline,
+            bus,
+            health,
+            cfg,
+        }
+    }
+
+    async fn poll_once(&self, feed_id: &str) -> Outcome {
+        let snapshot = self.cfg.load_full();
+        let feed = snapshot.feed(feed_id).unwrap().clone();
+        let adapter = RssAdapter::new(feed_id.to_string());
+        let items = adapter.poll(&client(), &snapshot).await.unwrap();
+        self.pipeline
+            .ingest(feed_id, feed.tier, &feed.topics, items)
+            .await
+    }
+
+    fn jsonl_lines(&self) -> Vec<Event> {
+        let mut events = Vec::new();
+        for entry in std::fs::read_dir(self.dir.join("data")).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                events.push(serde_json::from_str::<Event>(line).unwrap());
+            }
+        }
+        events
+    }
+}
+
+#[tokio::test]
+async fn a_real_feed_flows_end_to_end_and_lands_on_disk_scored_and_tagged() {
+    let dir = scratch("e2e");
+    let url = serve_feed(feed_body(&[
+        (
+            "Nvidia raises fourth-quarter revenue guidance to $37 billion",
+            "/news/nvda-guidance",
+        ),
+        (
+            "Micron begins volume shipment of HBM memory",
+            "/news/mu-hbm",
+        ),
+    ]))
+    .await;
+    let cfg = write_config(&dir, &[("test-newsroom", &url, 1)]);
+    let harness = Harness::new(dir.clone(), cfg);
+
+    let outcome = harness.poll_once("test-newsroom").await;
+    assert_eq!(outcome.new, 2, "both items are new on the first poll");
+    assert_eq!(outcome.merged, 0);
+
+    let events = harness.bus.recent(10);
+    assert_eq!(events.len(), 2);
+
+    let nvda = events
+        .iter()
+        .find(|e| e.tickers.contains(&"NVDA".into()))
+        .unwrap();
+    assert!(
+        nvda.topics.contains(&"semis".to_string()),
+        "feed topic applied"
+    );
+    assert_eq!(nvda.source, "test-newsroom");
+    assert!(
+        nvda.canonical_url.ends_with("/news/nvda-guidance"),
+        "relative link resolved against the feed url: {}",
+        nvda.canonical_url
+    );
+    assert!(nvda.ts_published.is_some());
+    assert_eq!(nvda.sources.len(), 1);
+    assert!(
+        !nvda.raw_text.is_empty(),
+        "description decoded into raw_text"
+    );
+    // Tier 1 + ticker + topic + "$37 billion" clears the configured threshold.
+    assert!(nvda.alerted, "score {} should have alerted", nvda.score);
+    assert!(nvda.score_parts.contains_key("hard_numbers"));
+
+    let mu = events
+        .iter()
+        .find(|e| e.tickers.contains(&"MU".into()))
+        .unwrap();
+    assert!(
+        mu.topics.contains(&"semis".to_string()),
+        "'hbm' keyword matched the semis topic"
+    );
+
+    // Everything is persisted regardless of whether it alerted.
+    let persisted = harness.jsonl_lines();
+    assert_eq!(persisted.len(), 2);
+
+    // Latency was measured, not assumed.
+    let (p50, _p95, samples) = harness.health.overall_latency();
+    assert_eq!(samples, 2);
+    assert!(p50.unwrap() >= 0.0);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn repolling_the_same_feed_emits_nothing_new() {
+    let dir = scratch("steady");
+    let url = serve_feed(feed_body(&[(
+        "Nvidia raises fourth-quarter revenue guidance to $37 billion",
+        "/news/nvda-guidance",
+    )]))
+    .await;
+    let cfg = write_config(&dir, &[("test-newsroom", &url, 1)]);
+    let harness = Harness::new(dir.clone(), cfg);
+
+    assert_eq!(harness.poll_once("test-newsroom").await.new, 1);
+
+    let second = harness.poll_once("test-newsroom").await;
+    assert_eq!(
+        second.new, 0,
+        "a feed re-serving its window must not re-emit"
+    );
+    assert_eq!(second.merged, 0);
+    assert_eq!(second.suppressed, 1);
+    assert_eq!(
+        harness.jsonl_lines().len(),
+        1,
+        "no duplicate record written"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_restart_does_not_spam_previously_seen_events() {
+    let dir = scratch("restart");
+    let url = serve_feed(feed_body(&[
+        (
+            "Nvidia raises fourth-quarter revenue guidance to $37 billion",
+            "/news/nvda-guidance",
+        ),
+        (
+            "Micron begins volume shipment of HBM memory",
+            "/news/mu-hbm",
+        ),
+    ]))
+    .await;
+    let cfg = write_config(&dir, &[("test-newsroom", &url, 1)]);
+
+    // First process: ingests both items.
+    let first = Harness::new(dir.clone(), cfg.clone());
+    assert_eq!(first.poll_once("test-newsroom").await.new, 2);
+    drop(first);
+
+    // Second process over the same data dir: rebuild state from JSONL, then poll
+    // the same still-populated feed.
+    let restarted = Harness::new(dir.clone(), cfg);
+    let loaded = restarted.pipeline.load_backfill().await.unwrap();
+    assert_eq!(loaded, 2, "backfill rebuilt the dedup index from disk");
+
+    let outcome = restarted.poll_once("test-newsroom").await;
+    assert_eq!(outcome.new, 0, "restart must not re-alert on known events");
+    assert_eq!(outcome.suppressed, 2);
+    assert_eq!(
+        restarted.jsonl_lines().len(),
+        2,
+        "restart must not duplicate records on disk"
+    );
+    // /recent is still useful immediately after the restart.
+    assert_eq!(restarted.bus.recent(10).len(), 2);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn the_same_story_from_two_sources_is_one_event_with_both_attached() {
+    let dir = scratch("dedup");
+    // Same story, different outlet: reworded headline, different host and path.
+    let wire_a = serve_feed(feed_body(&[(
+        "Nvidia raises fourth-quarter revenue guidance to $37 billion",
+        "/news/nvda-guidance",
+    )]))
+    .await;
+    let wire_b = serve_feed(feed_body(&[(
+        "Nvidia raises fourth quarter revenue guidance to $37 billion",
+        "/story/nvidia-guidance-raise",
+    )]))
+    .await;
+
+    let cfg = write_config(&dir, &[("wire-a", &wire_a, 2), ("wire-b", &wire_b, 1)]);
+    let harness = Harness::new(dir.clone(), cfg);
+
+    let a = harness.poll_once("wire-a").await;
+    assert_eq!(a.new, 1);
+    let first_score = harness.bus.recent(1)[0].score;
+
+    let b = harness.poll_once("wire-b").await;
+    assert_eq!(b.new, 0, "the second wire must not create a second event");
+    assert_eq!(b.merged, 1);
+
+    let events = harness.bus.recent(10);
+    assert_eq!(events.len(), 1, "three wires, one story, one event");
+    let event = &events[0];
+    assert_eq!(event.sources.len(), 2, "both sources attached");
+    let names: Vec<&str> = event.sources.iter().map(|s| s.source.as_str()).collect();
+    assert!(names.contains(&"wire-a") && names.contains(&"wire-b"));
+    // wire-b is tier 1 against wire-a's tier 2, so corroboration raised the score.
+    assert!(
+        event.score > first_score,
+        "a higher-tier corroboration should raise the score: {first_score} -> {}",
+        event.score
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn http_surface_serves_recent_health_and_a_live_stream() {
+    let dir = scratch("http");
+    let url = serve_feed(feed_body(&[(
+        "Nvidia raises fourth-quarter revenue guidance to $37 billion",
+        "/news/nvda-guidance",
+    )]))
+    .await;
+    let cfg = write_config(&dir, &[("test-newsroom", &url, 1)]);
+    let harness = Harness::new(dir.clone(), cfg);
+    harness.health.register("test-newsroom");
+
+    let state = vestitor::http::AppState {
+        bus: harness.bus.clone(),
+        health: harness.health.clone(),
+        cfg: harness.cfg.clone(),
+        pipeline: harness.pipeline.clone(),
+        started_at: chrono::Utc::now(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, vestitor::http::router(state))
+            .await
+            .unwrap();
+    });
+
+    let http = client();
+
+    // Subscribe to the stream *before* ingesting, then confirm the event arrives
+    // live rather than only via /recent.
+    let mut sse = http.get(format!("{base}/stream")).send().await.unwrap();
+    assert_eq!(sse.status(), 200);
+    assert_eq!(
+        sse.headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "text/event-stream"
+    );
+    // Wait until the subscriber is actually attached, so the publish cannot race it.
+    while harness.bus.subscriber_count() == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(harness.poll_once("test-newsroom").await.new, 1);
+
+    let recent: serde_json::Value = http
+        .get(format!("{base}/recent?n=10"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recent["count"], 1);
+    assert_eq!(recent["events"][0]["source"], "test-newsroom");
+    assert_eq!(recent["events"][0]["tickers"][0], "NVDA");
+    assert_eq!(recent["events"][0]["alerted"], true);
+
+    let health: serde_json::Value = http
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["adapters_configured"], 1);
+    assert_eq!(health["events"]["recent_buffered"], 1);
+    assert_eq!(health["latency"]["target_secs"], 30.0);
+    assert!(
+        health["latency"]["p95_secs"].is_number(),
+        "latency must be measured and reported, got {}",
+        health["latency"]
+    );
+    assert_eq!(health["adapters"][0]["id"], "test-newsroom");
+
+    // A bad query is rejected rather than silently coerced.
+    let bad = http.get(format!("{base}/recent?n=0")).send().await.unwrap();
+    assert_eq!(bad.status(), 400);
+
+    // Read the open-ended stream incrementally until the event shows up. Reading
+    // to end would block forever — SSE connections stay open by design.
+    let mut buf = String::new();
+    let deadline = std::time::Duration::from_secs(10);
+    let read = tokio::time::timeout(deadline, async {
+        while let Some(chunk) = sse.chunk().await.unwrap() {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            if buf.contains("NVDA") {
+                return buf.clone();
+            }
+        }
+        buf.clone()
+    })
+    .await
+    .expect("timed out waiting for the event on /stream");
+
+    assert!(
+        read.contains("event: event"),
+        "sse event type missing: {read}"
+    );
+    assert!(
+        read.contains("NVDA"),
+        "sse payload missing the event: {read}"
+    );
+    assert!(
+        read.contains("\"alerted\":true"),
+        "sse payload not the full event: {read}"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

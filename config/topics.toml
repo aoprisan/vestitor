@@ -1,0 +1,59 @@
+# Topic -> keyword mapping. Same matching rules as tickers.toml, same hot
+# reload, no rebuild.
+#
+# Topics come from two places and are unioned:
+#   1. keyword matches against the headline and summary, from this file
+#   2. the static `topics = [...]` declared on the feed in vestitor.toml
+#
+# That second path is why an item from the NVIDIA newsroom is tagged `semis`
+# even when the headline never says "semiconductor".
+
+[topics]
+
+bigtech = [
+  "big tech", "antitrust", "doj lawsuit", "ftc probe", "eu commission fine",
+  "digital markets act", "app store", "cloud spending", "capex guidance",
+  "share buyback", "stock split",
+]
+
+ai = [
+  "artificial intelligence", "large language model", "llm", "foundation model",
+  "generative ai", "inference cost", "training run", "gpu cluster",
+  "data center buildout", "ai accelerator", "neural processing",
+  "model release", "compute cluster",
+]
+
+semis = [
+  "semiconductor", "chipmaker", "chip maker", "foundry", "wafer", "fab capacity",
+  "lithography", "euv", "hbm", "high bandwidth memory", "dram", "nand",
+  "node process", "3nm", "2nm", "tape out", "yield rate", "chip shortage",
+  "wafer fab equipment", "advanced packaging", "cowos",
+]
+
+policy = [
+  "export control", "entity list", "tariff", "sanction", "chips act",
+  "commerce department", "bureau of industry and security", "outbound investment",
+  "national security review", "cfius", "license requirement",
+]
+
+filings = [
+  "form 8-k", "material definitive agreement", "results of operations",
+  "departure of directors", "regulation fd", "item 2.02", "item 5.02",
+  "guidance update", "restatement",
+]
+
+# --- Adapter 2 (wire keyword filter) keyword set ---------------------------
+# Shipped now so the topic tagging is live for any source that mentions it, and
+# so the list is reviewable before that adapter is built. Not yet wired to a
+# dedicated wire adapter.
+hormuz = [
+  "strait of hormuz", "hormuz", "persian gulf", "arabian gulf",
+  "gulf of oman", "bandar abbas", "iran navy", "irgc navy", "irgc seizure",
+  "tanker seized", "tanker attack", "vessel seized", "vessel attacked",
+  "shipping lane closed", "maritime chokepoint", "convoy escort",
+  "war risk premium", "war risk insurance", "marine insurance rates",
+  "crude tanker rates", "vlcc rates", "freight rates surge",
+  "houthi", "red sea attack", "bab el-mandeb", "suez canal",
+  "oil supply disruption", "energy shipments halted", "mine laid",
+  "gps jamming shipping", "navigation warning",
+]

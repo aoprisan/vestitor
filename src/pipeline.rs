@@ -1,0 +1,337 @@
+//! The single path every raw item takes on its way to disk and the stream:
+//! resolve -> canonicalize -> dedup -> enrich -> score -> persist -> publish.
+//!
+//! Adapters never touch this logic; they only produce [`RawItem`]s. That is what
+//! keeps a new adapter cheap and keeps scoring consistent across sources.
+
+use crate::bus::Bus;
+use crate::config::ConfigHandle;
+use crate::dedup::{DedupIndex, Match};
+use crate::enrich::{match_haystack, match_keys, merge_topics};
+use crate::event::{Event, RawItem, SourceRef, event_id};
+use crate::health::HealthRegistry;
+use crate::normalize::{canonicalize_url, normalize_title};
+use crate::score::{ScoreInput, score};
+use crate::store::Store;
+use chrono::Utc;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Outcome {
+    pub new: u64,
+    pub merged: u64,
+    /// Already known, with nothing new to record. The normal case for a feed
+    /// re-serving its window, and for everything replayed after a restart.
+    pub suppressed: u64,
+}
+
+pub struct Pipeline {
+    cfg: ConfigHandle,
+    store: Arc<Store>,
+    bus: Arc<Bus>,
+    health: Arc<HealthRegistry>,
+    index: tokio::sync::Mutex<DedupIndex>,
+    client: reqwest::Client,
+}
+
+impl Pipeline {
+    pub fn new(
+        cfg: ConfigHandle,
+        store: Arc<Store>,
+        bus: Arc<Bus>,
+        health: Arc<HealthRegistry>,
+        client: reqwest::Client,
+    ) -> Self {
+        Self {
+            cfg,
+            store,
+            bus,
+            health,
+            index: tokio::sync::Mutex::new(DedupIndex::new()),
+            client,
+        }
+    }
+
+    /// Rebuild dedup state from JSONL and seed /recent. Must run before any
+    /// adapter starts, otherwise the first poll after a restart re-emits
+    /// everything the feed still has in its window.
+    pub async fn load_backfill(&self) -> anyhow::Result<usize> {
+        let hours = self.cfg.load().ingest.backfill_hours;
+        let events = self.store.load_since(hours)?;
+        let count = events.len();
+
+        let mut index = self.index.lock().await;
+        for event in &events {
+            let norm_title = normalize_title(&event.title);
+            index.insert(event.clone(), norm_title, None);
+            // Every URL any source used for this story must route back to it.
+            for source in &event.sources {
+                index.alias_raw_url(source.url.clone(), &event.id);
+            }
+        }
+        drop(index);
+
+        self.bus.seed(events);
+        Ok(count)
+    }
+
+    pub async fn index_len(&self) -> usize {
+        self.index.lock().await.tracked()
+    }
+
+    pub async fn ingest(
+        &self,
+        adapter_id: &str,
+        tier: u8,
+        feed_topics: &[String],
+        items: Vec<RawItem>,
+    ) -> Outcome {
+        let mut outcome = Outcome::default();
+        for item in items {
+            match self.ingest_one(adapter_id, tier, feed_topics, item).await {
+                Ok(o) => {
+                    outcome.new += o.new;
+                    outcome.merged += o.merged;
+                    outcome.suppressed += o.suppressed;
+                }
+                // One bad item must not abandon the rest of the batch.
+                Err(err) => tracing::warn!(adapter = adapter_id, error = %err, "dropping item"),
+            }
+        }
+
+        {
+            let cfg = self.cfg.load();
+            self.index.lock().await.prune(cfg.dedup.window_hours);
+        }
+        self.health
+            .record_outcome(adapter_id, outcome.new, outcome.merged, outcome.suppressed);
+        outcome
+    }
+
+    async fn ingest_one(
+        &self,
+        adapter_id: &str,
+        tier: u8,
+        feed_topics: &[String],
+        item: RawItem,
+    ) -> anyhow::Result<Outcome> {
+        let cfg = self.cfg.load();
+        let raw_canonical = canonicalize_url(&item.url);
+
+        // Tier 1: URL seen before. Resolves the overwhelming majority of items
+        // without a network round trip or a similarity scan.
+        let known_id = self
+            .index
+            .lock()
+            .await
+            .by_raw_url(&raw_canonical)
+            .map(|e| e.id.clone());
+        if let Some(id) = known_id {
+            return self
+                .record_sighting(&id, adapter_id, tier, feed_topics, &item, &raw_canonical)
+                .await;
+        }
+
+        // Genuinely new URL — now it is worth paying for redirect resolution.
+        let resolved = if cfg.ingest.resolve_redirects {
+            self.resolve_redirect(&item.url, cfg.ingest.redirect_timeout_secs)
+                .await
+        } else {
+            item.url.clone()
+        };
+        let canonical_url = canonicalize_url(&resolved);
+        let norm_title = normalize_title(&item.title);
+        let id = event_id(&canonical_url, &norm_title);
+
+        let matched = {
+            let index = self.index.lock().await;
+            index.lookup(&id, &norm_title, &canonical_url, &cfg.dedup)
+        };
+
+        if let Match::Known(existing_id) = matched {
+            self.index
+                .lock()
+                .await
+                .alias_raw_url(raw_canonical.clone(), &existing_id);
+            return self
+                .record_sighting(
+                    &existing_id,
+                    adapter_id,
+                    tier,
+                    feed_topics,
+                    &item,
+                    &canonical_url,
+                )
+                .await;
+        }
+
+        let now = Utc::now();
+        let haystack = match_haystack(&[&item.title, &item.raw_text]);
+        let tickers = match_keys(&haystack, &cfg.tickers);
+        let topics = merge_topics(match_keys(&haystack, &cfg.topics), feed_topics);
+
+        let scored = score(
+            &ScoreInput {
+                tier,
+                topics: &topics,
+                tickers: &tickers,
+                title: &item.title,
+                raw_text: &item.raw_text,
+                ts_published: item.ts_published,
+                now,
+            },
+            &cfg.scoring,
+        );
+
+        let event = Event {
+            id: id.clone(),
+            ts_published: item.ts_published,
+            ts_ingested: now,
+            source: adapter_id.to_string(),
+            title: item.title.clone(),
+            canonical_url: canonical_url.clone(),
+            raw_text: item.raw_text.clone(),
+            topics,
+            tickers,
+            score: scored.score,
+            alerted: scored.score >= cfg.scoring.threshold,
+            sources: vec![SourceRef {
+                source: adapter_id.to_string(),
+                url: canonical_url.clone(),
+                ts_published: item.ts_published,
+                ts_ingested: now,
+            }],
+            score_parts: scored.parts,
+        };
+
+        if let Some(latency) = event.latency_secs() {
+            self.health.record_latency(adapter_id, latency);
+        }
+
+        self.store.append(&event).await?;
+        self.index
+            .lock()
+            .await
+            .insert(event.clone(), norm_title, Some(raw_canonical));
+        self.bus.publish("event", event);
+
+        Ok(Outcome {
+            new: 1,
+            ..Default::default()
+        })
+    }
+
+    /// A second sighting of a known story. Adds a source if this one is new,
+    /// otherwise does nothing at all — that silence is the restart-quiet path.
+    async fn record_sighting(
+        &self,
+        event_id: &str,
+        adapter_id: &str,
+        tier: u8,
+        feed_topics: &[String],
+        item: &RawItem,
+        url: &str,
+    ) -> anyhow::Result<Outcome> {
+        let cfg = self.cfg.load();
+        let Some(mut event) = self.index.lock().await.get(event_id).cloned() else {
+            return Ok(Outcome {
+                suppressed: 1,
+                ..Default::default()
+            });
+        };
+
+        let already = event
+            .sources
+            .iter()
+            .any(|s| s.source == adapter_id && s.url == url);
+        if already {
+            return Ok(Outcome {
+                suppressed: 1,
+                ..Default::default()
+            });
+        }
+
+        let now = Utc::now();
+        event.sources.push(SourceRef {
+            source: adapter_id.to_string(),
+            url: url.to_string(),
+            ts_published: item.ts_published,
+            ts_ingested: now,
+        });
+
+        // Corroboration can only raise confidence: a higher-tier source
+        // reporting the same story lifts the score, never lowers it.
+        let haystack = match_haystack(&[&item.title, &item.raw_text]);
+        let tickers: BTreeSet<String> = event
+            .tickers
+            .iter()
+            .cloned()
+            .chain(match_keys(&haystack, &cfg.tickers))
+            .collect();
+        let topics: BTreeSet<String> = event
+            .topics
+            .iter()
+            .cloned()
+            .chain(merge_topics(
+                match_keys(&haystack, &cfg.topics),
+                feed_topics,
+            ))
+            .collect();
+        event.tickers = tickers.into_iter().collect();
+        event.topics = topics.into_iter().collect();
+
+        let scored = score(
+            &ScoreInput {
+                tier,
+                topics: &event.topics,
+                tickers: &event.tickers,
+                title: &item.title,
+                raw_text: &item.raw_text,
+                ts_published: item.ts_published,
+                now,
+            },
+            &cfg.scoring,
+        );
+        if scored.score > event.score {
+            event.score = scored.score;
+            event.score_parts = scored.parts;
+        }
+        // Never retract an alert that already fired.
+        event.alerted = event.alerted || event.score >= cfg.scoring.threshold;
+
+        if let Some(published) = item.ts_published {
+            let latency = now.signed_duration_since(published).num_milliseconds() as f64 / 1000.0;
+            if latency >= 0.0 {
+                self.health.record_latency(adapter_id, latency);
+            }
+        }
+
+        self.store.append(&event).await?;
+        self.index.lock().await.replace(event.clone());
+        self.bus.publish("update", event);
+
+        Ok(Outcome {
+            merged: 1,
+            ..Default::default()
+        })
+    }
+
+    /// Follow redirects to the destination URL. Falls back to the input on any
+    /// failure — an unresolvable redirect is not a reason to drop a headline.
+    async fn resolve_redirect(&self, url: &str, timeout_secs: u64) -> String {
+        let timeout = Duration::from_secs(timeout_secs.max(1));
+
+        if let Ok(resp) = self.client.head(url).timeout(timeout).send().await
+            && resp.status().is_success()
+        {
+            return resp.url().to_string();
+        }
+        // Plenty of newsrooms reject HEAD; retry as GET and drop the body unread.
+        match self.client.get(url).timeout(timeout).send().await {
+            Ok(resp) if resp.status().is_success() => resp.url().to_string(),
+            _ => url.to_string(),
+        }
+    }
+}

@@ -1,0 +1,281 @@
+//! TOML configuration, split across three files so the two you actually edit
+//! day to day (tickers, topics) are separate from service wiring.
+//!
+//! Everything here is hot-reloaded: a background task stats the files and
+//! swaps in a new [`Config`] on change. A file that fails to parse is logged
+//! and ignored — the running config is never replaced with a broken one.
+
+use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+pub type ConfigHandle = Arc<ArcSwap<Config>>;
+
+/// Wrap a loaded config in the hot-swappable handle every component reads from.
+pub fn handle(cfg: Config) -> ConfigHandle {
+    Arc::new(ArcSwap::from_pointee(cfg))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    pub service: ServiceConfig,
+    pub ingest: IngestConfig,
+    pub dedup: DedupConfig,
+    pub scoring: ScoringConfig,
+    pub backoff: BackoffConfig,
+    #[serde(default)]
+    pub feeds: Vec<FeedConfig>,
+
+    /// Loaded from tickers.toml, merged in at load time.
+    #[serde(skip)]
+    pub tickers: BTreeMap<String, Vec<String>>,
+    /// Loaded from topics.toml, merged in at load time.
+    #[serde(skip)]
+    pub topics: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceConfig {
+    pub bind: String,
+    pub data_dir: PathBuf,
+    #[serde(default = "d_reload")]
+    pub config_reload_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestConfig {
+    #[serde(default = "d_poll")]
+    pub default_poll_interval_secs: u64,
+    #[serde(default = "d_timeout")]
+    pub http_timeout_secs: u64,
+    /// Sent on every outbound request. SEC EDGAR *requires* a real contact
+    /// address here and will 403 you without one.
+    pub user_agent: String,
+    #[serde(default = "d_backfill")]
+    pub backfill_hours: i64,
+    #[serde(default = "d_true")]
+    pub resolve_redirects: bool,
+    #[serde(default = "d_redirect_timeout")]
+    pub redirect_timeout_secs: u64,
+    #[serde(default = "d_recent_cap")]
+    pub recent_capacity: usize,
+    /// How often the supervisor reconciles running adapter tasks against config.
+    #[serde(default = "d_reconcile")]
+    pub reconcile_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DedupConfig {
+    #[serde(default = "d_dedup_window")]
+    pub window_hours: i64,
+    /// Jaro-Winkler similarity on normalized titles, above which two items are
+    /// the same story.
+    #[serde(default = "d_title_sim")]
+    pub title_similarity: f64,
+    /// Jaccard overlap on title token sets. Catches reordered/reworded headlines
+    /// that string distance misses.
+    #[serde(default = "d_jaccard")]
+    pub token_jaccard: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoringConfig {
+    /// Events at or above this score set `alerted: true`. Everything is stored
+    /// regardless.
+    pub threshold: f64,
+    pub weights: ScoringWeights,
+    #[serde(default = "d_halflife")]
+    pub recency_halflife_mins: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoringWeights {
+    pub source_tier: f64,
+    pub topic_match: f64,
+    pub ticker_match: f64,
+    pub hard_numbers: f64,
+    pub recency: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackoffConfig {
+    #[serde(default = "d_backoff_base")]
+    pub base_secs: u64,
+    #[serde(default = "d_backoff_max")]
+    pub max_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FeedConfig {
+    pub id: String,
+    pub url: String,
+    /// 1 = primary (company IR, regulator, exchange), 2 = wire, 3 = trade press.
+    #[serde(default = "d_tier")]
+    pub tier: u8,
+    #[serde(default)]
+    pub topics: Vec<String>,
+    #[serde(default)]
+    pub poll_interval_secs: Option<u64>,
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    /// Per-feed request headers, merged over the defaults.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+fn d_true() -> bool {
+    true
+}
+fn d_tier() -> u8 {
+    2
+}
+fn d_reload() -> u64 {
+    5
+}
+fn d_poll() -> u64 {
+    30
+}
+fn d_timeout() -> u64 {
+    15
+}
+fn d_backfill() -> i64 {
+    12
+}
+fn d_redirect_timeout() -> u64 {
+    4
+}
+fn d_recent_cap() -> usize {
+    1000
+}
+fn d_reconcile() -> u64 {
+    10
+}
+fn d_dedup_window() -> i64 {
+    24
+}
+fn d_title_sim() -> f64 {
+    0.90
+}
+fn d_jaccard() -> f64 {
+    0.75
+}
+fn d_halflife() -> f64 {
+    45.0
+}
+fn d_backoff_base() -> u64 {
+    5
+}
+fn d_backoff_max() -> u64 {
+    600
+}
+
+/// The three files that make up a configuration.
+#[derive(Debug, Clone)]
+pub struct ConfigPaths {
+    pub main: PathBuf,
+    pub tickers: PathBuf,
+    pub topics: PathBuf,
+}
+
+impl ConfigPaths {
+    pub fn from_main(main: impl AsRef<Path>) -> Self {
+        let main = main.as_ref().to_path_buf();
+        let dir = main.parent().unwrap_or(Path::new(".")).to_path_buf();
+        Self {
+            tickers: dir.join("tickers.toml"),
+            topics: dir.join("topics.toml"),
+            main,
+        }
+    }
+
+    fn all(&self) -> [&Path; 3] {
+        [&self.main, &self.tickers, &self.topics]
+    }
+
+    /// Fingerprint used to detect edits. Missing files fingerprint as absent
+    /// rather than erroring, so creating tickers.toml later still triggers a reload.
+    pub fn fingerprint(&self) -> Vec<Option<SystemTime>> {
+        self.all()
+            .iter()
+            .map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+            .collect()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct KeywordFile {
+    #[serde(flatten)]
+    entries: BTreeMap<String, Vec<String>>,
+}
+
+pub fn load(paths: &ConfigPaths) -> Result<Config> {
+    let text = std::fs::read_to_string(&paths.main)
+        .with_context(|| format!("reading {}", paths.main.display()))?;
+    let mut cfg: Config =
+        toml::from_str(&text).with_context(|| format!("parsing {}", paths.main.display()))?;
+
+    cfg.tickers = load_keyword_file(&paths.tickers, "tickers")?;
+    cfg.topics = load_keyword_file(&paths.topics, "topics")?;
+
+    validate(&cfg)?;
+    Ok(cfg)
+}
+
+/// Both keyword files use the same shape: `[section]` then `KEY = ["alias", ...]`.
+/// An absent file is not an error — it just means no mappings.
+fn load_keyword_file(path: &Path, section: &str) -> Result<BTreeMap<String, Vec<String>>> {
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let parsed: BTreeMap<String, KeywordFile> =
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(parsed
+        .get(section)
+        .map(|f| f.entries.clone())
+        .unwrap_or_default())
+}
+
+fn validate(cfg: &Config) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for feed in &cfg.feeds {
+        anyhow::ensure!(
+            seen.insert(feed.id.as_str()),
+            "duplicate feed id {:?} — ids must be unique, they key health and dedup state",
+            feed.id
+        );
+        url::Url::parse(&feed.url)
+            .with_context(|| format!("feed {:?} has an unparseable url {:?}", feed.id, feed.url))?;
+    }
+    anyhow::ensure!(
+        (0.0..=1.0).contains(&cfg.scoring.threshold),
+        "scoring.threshold must be within 0.0..=1.0, got {}",
+        cfg.scoring.threshold
+    );
+    let w = &cfg.scoring.weights;
+    let total = w.source_tier + w.topic_match + w.ticker_match + w.hard_numbers + w.recency;
+    anyhow::ensure!(
+        total > 0.0,
+        "scoring weights sum to zero — every event would score 0"
+    );
+    Ok(())
+}
+
+impl Config {
+    pub fn poll_interval(&self, feed: &FeedConfig) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            feed.poll_interval_secs
+                .unwrap_or(self.ingest.default_poll_interval_secs)
+                .max(1),
+        )
+    }
+
+    pub fn feed(&self, id: &str) -> Option<&FeedConfig> {
+        self.feeds.iter().find(|f| f.id == id)
+    }
+}
