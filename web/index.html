@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Vestitor — alert console (mock)</title>
+    <meta
+      name="description"
+      content="Mock PWA console for Vestitor, a news-alerting ingestion service for 0DTE index and single-name options. Synthetic data only."
+    />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#0b0f14" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f4f6f8" media="(prefers-color-scheme: light)" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./icons/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Vestitor" />
+    <link rel="stylesheet" href="./app.css" />
+  </head>
+  <body>
+    <div class="mockbar" role="note">
+      <strong>MOCK</strong>
+      <span>Synthetic events, generated in the browser. Not real news, no live feeds, no backend.</span>
+    </div>
+
+    <header class="topbar">
+      <div class="brand">
+        <img src="./icons/icon-192.png" alt="" width="28" height="28" />
+        <div>
+          <div class="brand-name">vestitor</div>
+          <div class="brand-sub">alert console</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span id="conn" class="pill pill-live" title="Mock stream state">
+          <span class="dot"></span><span id="conn-label">live</span>
+        </span>
+        <span id="status" class="pill" title="Overall service status">—</span>
+        <button id="install" class="btn" hidden>Install</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab is-active" role="tab" data-view="stream" aria-selected="true">Stream</button>
+      <button class="tab" role="tab" data-view="health" aria-selected="false">Health</button>
+      <button class="tab" role="tab" data-view="about" aria-selected="false">About</button>
+    </nav>
+
+    <main>
+      <section id="view-stream" class="view" role="tabpanel">
+        <div class="stats" id="stats">
+          <div class="stat"><span class="stat-k">alerts</span><span class="stat-v" id="stat-alerts">0</span></div>
+          <div class="stat"><span class="stat-k">events</span><span class="stat-v" id="stat-events">0</span></div>
+          <div class="stat"><span class="stat-k">p95 latency</span><span class="stat-v" id="stat-p95">—</span></div>
+          <div class="stat"><span class="stat-k">sources ok</span><span class="stat-v" id="stat-sources">—</span></div>
+        </div>
+
+        <div class="controls">
+          <input
+            id="q"
+            type="search"
+            placeholder="filter by title, ticker, topic or source  ( / )"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <label class="check"
+            ><input type="checkbox" id="alerts-only" /><span>alerts only</span></label
+          >
+          <button id="pause" class="btn" aria-pressed="false">Pause</button>
+        </div>
+
+        <div id="chips" class="chips" aria-label="Ticker filters"></div>
+
+        <ul id="feed" class="feed" aria-live="polite" aria-relevant="additions"></ul>
+        <p id="empty" class="empty" hidden>Nothing matches that filter.</p>
+      </section>
+
+      <section id="view-health" class="view" role="tabpanel" hidden>
+        <div class="panel">
+          <h2>Overall</h2>
+          <dl class="kv" id="health-overall"></dl>
+          <p class="note" id="latency-note"></p>
+        </div>
+        <div class="panel">
+          <h2>Adapters</h2>
+          <div class="table-wrap">
+            <table class="table" id="health-table">
+              <thead>
+                <tr>
+                  <th>source</th>
+                  <th>kind</th>
+                  <th class="num">tier</th>
+                  <th class="num">poll</th>
+                  <th>last success</th>
+                  <th class="num">items</th>
+                  <th class="num">new</th>
+                  <th class="num">merged</th>
+                  <th class="num">suppressed</th>
+                  <th class="num">p50</th>
+                  <th class="num">p95</th>
+                  <th class="num">fails</th>
+                  <th>last error</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-about" class="view" role="tabpanel" hidden>
+        <div class="panel prose">
+          <h2>What this is</h2>
+          <p>
+            A front-end mock of an alert console for
+            <a href="https://github.com/aoprisan/vestitor">vestitor</a>, a news-alerting ingestion
+            service for 0DTE index and single-name options. The real service is a Rust process that
+            polls two dozen primary sources and serves <code>/stream</code> (SSE),
+            <code>/recent</code> and <code>/health</code> on loopback. It ships no UI.
+          </p>
+          <p>
+            This page is deployed to GitHub Pages by
+            <code>.github/workflows/pages.yml</code>. Pages is static, so there is no service to
+            talk to: <strong>every event here is synthetic</strong>, generated in the browser from
+            <code>web/mock/corpus.json</code>. Headlines are invented, and every link uses the
+            reserved <code>.invalid</code> TLD so nothing can resolve or be mistaken for real news.
+          </p>
+
+          <h2>What is faithful to the real thing</h2>
+          <ul>
+            <li>The event schema, field for field, including <code>sources</code> and <code>score_parts</code>.</li>
+            <li>
+              Scoring: the same five weighted components and the shipped weights and
+              <code>threshold = 0.62</code>, so the calibration in the README holds here too.
+            </li>
+            <li>Ticker and topic matching: word-boundary aware, punctuation-insensitive, unioned with the source's declared topics.</li>
+            <li>
+              Stream semantics: <code>event</code> for a new story, <code>update</code> when an
+              existing one gains a source or a higher score. Corroboration raises the score and never
+              retracts an alert.
+            </li>
+            <li>Latency is measured only from source-supplied timestamps; items without one are excluded, not counted as zero.</li>
+            <li><code>/health</code> shape, including nearest-rank percentiles and two deliberately failing sources.</li>
+          </ul>
+
+          <h2>What is not simulated</h2>
+          <ul>
+            <li>Fetching, conditional GET, redirect resolution and URL canonicalization.</li>
+            <li>The three-tier dedup index — corroboration is scripted in the corpus, not derived from title similarity.</li>
+            <li>Hot config reload, adapter backoff curves, JSONL persistence.</li>
+          </ul>
+
+          <h2>Pointing it at a real service</h2>
+          <p>
+            Nothing here talks to <code>localhost:8787</code>: a page served over HTTPS cannot read a
+            plain-HTTP local endpoint that also has no CORS headers. To watch a live stream, run the
+            service and use the endpoints directly:
+          </p>
+          <pre><code>just run
+curl -N localhost:8787/stream
+just health</code></pre>
+          <h2>Offline</h2>
+          <p>
+            Installable and offline-capable: a service worker precaches the app shell and the mock
+            corpus, so the console opens and keeps generating events with no network.
+            <span id="sw-state" class="note"></span>
+          </p>
+        </div>
+      </section>
+    </main>
+
+    <dialog id="detail" class="detail">
+      <button class="detail-close" data-close aria-label="Close">✕</button>
+      <div id="detail-body"></div>
+    </dialog>
+
+    <div id="toast" class="toast" hidden role="status"></div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

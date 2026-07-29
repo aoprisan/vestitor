@@ -12,6 +12,7 @@ just run                  # start the service
 just probe                # fetch every source once, report what actually works
 curl -N localhost:8787/stream
 just check                # fmt + clippy -D warnings + tests
+just web                  # the mock console — synthetic data, see below
 ```
 
 ---
@@ -341,6 +342,10 @@ src/
 tests/ingestion.rs  adapter 1 end-to-end over real HTTP against a local server
 tests/truthsocial.rs
                     adapter 3 against a local server speaking the Mastodon shape
+web/                mock PWA console, deployed to GitHub Pages (see below)
+scripts/            icon generator and pre-deploy checks for web/
+.github/workflows/pages.yml
+                    builds nothing, uploads web/ to Pages
 ```
 
 69 tests. The service itself never manufactures an event: test fixtures live in
@@ -395,6 +400,56 @@ is fragile, near-certainly against the terms, and risks IP blocking. If the API
 turns out to be closed, my recommendation is to take the gap rather than
 substitute either — the adapter can be disabled with `enabled = false` without
 touching anything else.
+
+---
+
+## The mock console (GitHub Pages)
+
+The service ships no UI, and this does not change that: `web/` is a **mock** front
+end — a static PWA that shows what an alert console over this stream would look
+like, deployed to GitHub Pages so it can be opened, installed and criticised
+without running anything.
+
+```sh
+just web          # http://localhost:8080/
+just web-check    # what the deploy is gated on
+```
+
+**Every event it shows is synthetic.** GitHub Pages is static, so there is no
+service to poll: the events are generated in the browser from
+`web/mock/corpus.json`. Headlines are invented, and every link uses the reserved
+`.invalid` TLD so nothing there can resolve or be read as real news. A banner says
+so on every screen. The rule that the service never manufactures an event still
+holds — `web/` is not readable from `just run` and is not served by it.
+
+What is faithful is the part worth reviewing: the event schema field for field,
+the five-component scoring with the shipped weights and threshold, word-boundary
+ticker and topic matching, `event` vs `update` semantics with corroboration that
+can only raise a score, and the `/health` shape including nearest-rank
+percentiles and two deliberately failing sources. Those rules are reimplemented
+in JavaScript alongside the Rust, so **a change to `src/score.rs` or
+`src/enrich.rs` needs the same change in `web/mock.js`** — nothing enforces it.
+What is not simulated: fetching, canonicalization, the dedup index, backoff, hot
+reload, persistence. `web/README.md` has the full split.
+
+It does not talk to a running service, and cannot: a page served over HTTPS
+cannot read `http://localhost:8787`, which also serves no CORS headers. For a
+live stream, use `curl -N localhost:8787/stream` and `just health`.
+
+### Deployment
+
+`.github/workflows/pages.yml` uploads `web/` as-is — no build step, no
+dependencies. It runs on pushes to `main` that touch `web/`, on pull requests
+(checks only, no deploy), and on demand via **Actions → pages → Run workflow**.
+The deploy is gated on `scripts/verify-web.mjs`: JSON parses, scripts parse as
+modules, every service-worker precache path and manifest icon resolves, no
+root-absolute asset paths (the site lives at `/<repo>/`, so `/app.css` would 404),
+and the committed icons match what `scripts/gen-icons.py` generates.
+
+**One-time setup, and it cannot be done from a workflow:** in the repository,
+*Settings → Pages → Build and deployment → Source* must be set to **GitHub
+Actions**. Until it is, the deploy job fails at `configure-pages`. The site then
+serves at `https://<owner>.github.io/<repo>/`.
 
 ---
 
