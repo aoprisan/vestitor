@@ -9,7 +9,8 @@ name: pages
 
 on:
   push:
-    branches: [main]
+    # Feature branches get the verify job only; see the deploy job's `if`.
+    branches: [main, 'claude/**']
     paths:
       - 'web/**'
       - 'scripts/gen-icons.py'
@@ -45,9 +46,11 @@ jobs:
   deploy:
     name: deploy to github pages
     needs: verify
-    # Pull requests get the verify job only: the github-pages environment
-    # normally restricts deployments to the default branch.
-    if: github.event_name != 'pull_request'
+    # Only main deploys. The github-pages environment normally restricts
+    # deployments to the default branch, so an attempt from anywhere else would
+    # fail on environment protection rather than produce a usable site.
+    # workflow_dispatch is allowed so a deploy can be re-run by hand.
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: read
