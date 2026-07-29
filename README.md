@@ -398,6 +398,24 @@ touching anything else.
 
 ---
 
+## Phase 2: the web client
+
+`web/` holds the alert surface that consumes this service — a static, dependency-free
+single-page client. It is documented separately in [`web/README.md`](web/README.md),
+including why it parses SSE by hand rather than using `EventSource`, and how to
+deploy it same-origin (which this service's loopback bind and absent CORS headers
+require).
+
+```
+just web          # serve it against the running service
+just web-mock     # serve it against a mock, no Rust process needed
+```
+
+Nothing in `src/` changed for it: the client is built entirely against the
+existing `/stream`, `/recent` and `/health` contract.
+
+---
+
 ## Next: adapter 2
 
 **Hormuz / shipping disruption.** The keyword set already ships in

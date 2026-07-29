@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#06080a">
+<title>vestitor</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-conn="init">
+
+<!-- A ── status bar. Owns the connection signal. -->
+<header id="bar">
+  <div class="bar-l">
+    <span id="conn" class="conn" role="button" tabindex="0"
+          title="Connection state. Click to retry now."><i class="dot"></i><span id="conn-text">INIT</span></span>
+    <span id="conn-sub" class="sub"></span>
+  </div>
+  <div class="bar-c">
+    <span class="brand">VESTITOR</span>
+  </div>
+  <div class="bar-r">
+    <span class="clock" id="clock-local" title="Local time">--:--:--</span>
+    <span class="sep">|</span>
+    <span class="clock" title="US market time"><span id="clock-et">--:--:--</span> <i id="clock-et-z">ET</i></span>
+    <span class="sep">|</span>
+    <span id="session" class="session" data-phase="unknown">SESSION ?</span>
+    <button id="cfg-toggle" type="button" class="icon-btn" title="Settings" aria-label="Settings">CFG</button>
+  </div>
+</header>
+
+<!-- Persistent, unmissable when the feed is not live. -->
+<div id="down-band" role="status" aria-live="assertive" hidden></div>
+
+<!-- B ── health strip. A silently dead adapter has to be visible here. -->
+<section id="health" aria-label="Adapter health">
+  <div class="health-l">
+    <span id="health-status" class="hstat" data-state="unknown">HEALTH ?</span>
+    <span id="health-lat" class="sub"></span>
+  </div>
+  <div id="adapters" class="adapters"></div>
+</section>
+
+<!-- C ── column header -->
+<div id="cols" aria-hidden="true">
+  <span></span>
+  <span>SCORE</span>
+  <span>ET TIME</span>
+  <span>TICKER</span>
+  <span>HEADLINE</span>
+  <span>SOURCE</span>
+  <span class="num" title="ts_ingested − ts_published: how late the source was">P&rarr;I</span>
+  <span class="num" title="render time − ts_ingested: how late this screen is">I&rarr;UI</span>
+  <span class="num">AGE</span>
+</div>
+
+<!-- D ── the list -->
+<main id="list" aria-label="Live events" aria-live="off"></main>
+<p id="empty" class="empty">waiting for the first event&hellip;</p>
+
+<footer id="foot">
+  <span id="count">0 events</span>
+  <span id="skew" hidden></span>
+  <span id="endpoint-label"></span>
+</footer>
+
+<dialog id="cfg">
+  <form method="dialog">
+    <h2>Settings</h2>
+    <label for="cfg-endpoint">Phase&nbsp;1 endpoint</label>
+    <input id="cfg-endpoint" type="text" spellcheck="false" autocapitalize="off"
+           placeholder="leave blank for same origin, or https://host:8787">
+    <p class="hint">
+      Blank means same origin &mdash; the recommended deployment, since the service
+      binds loopback and sends no CORS headers. A cross-origin value only works if
+      you put <code>Access-Control-Allow-Origin</code> in front of it.
+    </p>
+    <label for="cfg-backfill">Backfill on connect</label>
+    <input id="cfg-backfill" type="number" min="0" max="1000" step="10">
+    <p class="hint">Events pulled from <code>/recent</code> after every (re)connect, to fill the gap a drop leaves.</p>
+    <menu>
+      <button value="cancel" type="submit" class="ghost">Cancel</button>
+      <button value="save" type="submit" id="cfg-save">Save &amp; reconnect</button>
+    </menu>
+  </form>
+</dialog>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

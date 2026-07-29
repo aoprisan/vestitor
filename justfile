@@ -41,3 +41,20 @@ health port="8787":
 
 recent n="20" port="8787":
     curl -s "localhost:{{port}}/recent?n={{n}}" | python3 -m json.tool
+
+# --- Phase 2: the web client (web/README.md) -------------------------------
+
+# Serve the client against the running service. Same-origin, as in production.
+web port="5173" upstream="http://127.0.0.1:8787":
+    node web/dev-proxy.mjs --port {{port}} --upstream {{upstream}}
+
+# Serve the client against the mock service, no Rust process needed.
+web-mock port="5173":
+    node web/mock-service.mjs --port 8788 & \
+    node web/dev-proxy.mjs --port {{port}} --upstream http://127.0.0.1:8788
+
+# Reproduce the failure the client exists to catch: a server that accepts the
+# stream and then says nothing. Expect NO DATA YET, never LIVE.
+web-silent port="5173":
+    node web/mock-service.mjs --port 8788 --silent & \
+    node web/dev-proxy.mjs --port {{port}} --upstream http://127.0.0.1:8788

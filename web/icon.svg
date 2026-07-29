@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192">
+  <rect width="192" height="192" fill="#06080a"/>
+  <!-- Score bars: the surface's own visual grammar, at icon scale. -->
+  <rect x="40" y="112" width="14" height="40" fill="#2b3a49"/>
+  <rect x="62" y="92"  width="14" height="60" fill="#4aa3ff"/>
+  <rect x="84" y="60"  width="14" height="92" fill="#ff9d2e"/>
+  <rect x="106" y="98" width="14" height="54" fill="#2b3a49"/>
+  <rect x="128" y="78" width="14" height="74" fill="#4aa3ff"/>
+  <circle cx="152" cy="44" r="12" fill="#35d07f"/>
+</svg>
