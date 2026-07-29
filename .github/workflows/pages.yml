@@ -3,9 +3,9 @@ name: pages
 # Deploys web/ (the mock PWA console) to GitHub Pages. There is no build step:
 # the directory is plain HTML/CSS/ES modules and is uploaded as-is.
 #
-# One-time repository setup: Settings -> Pages -> Build and deployment ->
-# Source = "GitHub Actions". Without that, the deploy job fails at the
-# configure-pages step.
+# configure-pages runs with `enablement: true`, so it sets the Pages source to
+# this workflow itself. If an org policy blocks that, set Settings -> Pages ->
+# Build and deployment -> Source = "GitHub Actions" by hand instead.
 
 on:
   push:
@@ -63,6 +63,12 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: actions/configure-pages@v5
+        with:
+          # Point the Pages site at this workflow rather than requiring the
+          # Settings -> Pages -> Source switch to be flipped by hand. Needs the
+          # pages: write permission above; if an org policy blocks it, set the
+          # source to "GitHub Actions" manually and this becomes a no-op.
+          enablement: true
 
       - uses: actions/upload-pages-artifact@v3
         with:

@@ -446,10 +446,17 @@ modules, every service-worker precache path and manifest icon resolves, no
 root-absolute asset paths (the site lives at `/<repo>/`, so `/app.css` would 404),
 and the committed icons match what `scripts/gen-icons.py` generates.
 
-**One-time setup, and it cannot be done from a workflow:** in the repository,
-*Settings → Pages → Build and deployment → Source* must be set to **GitHub
-Actions**. Until it is, the deploy job fails at `configure-pages`. The site then
-serves at `https://<owner>.github.io/<repo>/`.
+`configure-pages` runs with `enablement: true`, so it points the Pages site at
+the workflow itself and no repository setting has to be flipped by hand. If an
+org policy blocks that, set *Settings → Pages → Build and deployment → Source*
+to **GitHub Actions** manually. The site serves at
+`https://<owner>.github.io/<repo>/` — for this repository,
+<https://aoprisan.github.io/vestitor/>.
+
+Nothing deploys until the workflow is on `main`: `workflow_dispatch` only offers
+refs whose workflow also exists on the default branch, and the `github-pages`
+environment normally refuses deployments from anywhere else. Merging this branch
+is what publishes the site.
 
 ---
 
