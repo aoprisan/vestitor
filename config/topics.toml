@@ -43,9 +43,8 @@ filings = [
 ]
 
 # --- Adapter 2 (wire keyword filter) keyword set ---------------------------
-# Shipped now so the topic tagging is live for any source that mentions it, and
-# so the list is reviewable before that adapter is built. Not yet wired to a
-# dedicated wire adapter.
+# Used both for normal topic tagging and as the admission allow-list for each
+# `filter_topic = "hormuz"` source in vestitor.toml.
 hormuz = [
   "strait of hormuz", "hormuz", "persian gulf", "arabian gulf",
   "gulf of oman", "bandar abbas", "iran navy", "irgc navy", "irgc seizure",

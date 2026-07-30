@@ -6,11 +6,10 @@
 //!   GET /api/v1/accounts/lookup?acct=<handle>   -> account, for its stable id
 //!   GET /api/v1/accounts/<id>/statuses          -> the posts
 //!
-//! This is the lowest-risk of the three options: a documented API used as
-//! documented, rather than a third-party bridge or a scraper. What is *not*
-//! established is whether the platform still serves it anonymously, requires a
-//! bearer token, or has closed it entirely — that could not be checked from the
-//! build environment. `vestitor probe` answers it in one command, and the
+//! This avoids a third-party bridge or scraper. A live probe on 2026-07-30
+//! reached the API but anonymous account lookup returned HTTP 403, so production
+//! use currently needs authorized credentials supplied through
+//! `bearer_token_env`. `vestitor probe` checks the deployment host, and the
 //! adapter reports auth failures as permanent rather than retrying forever.
 
 use super::{Adapter, PollError, permanent};

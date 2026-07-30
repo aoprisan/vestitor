@@ -1,11 +1,11 @@
 //! End-to-end tests for adapter 3, against a local server speaking the
 //! Mastodon-compatible API shape.
 //!
-//! The live endpoint was unreachable from the build environment, so this is how
-//! the adapter's behaviour is pinned: request shape, account-id caching,
-//! reply/boost handling, and the permanent-vs-transient error split. If the real
-//! API differs from this shape, `just probe` says so and these tests say exactly
-//! what the adapter expected.
+//! The live endpoint rejects anonymous account lookup, so this is how the
+//! adapter's behaviour is pinned without putting credentials in the test suite:
+//! request shape, account-id caching, reply/boost handling, bearer auth, and the
+//! permanent-vs-transient error split. If the real API differs from this shape,
+//! `just probe` says so and these tests say exactly what the adapter expected.
 //!
 //! As in `ingestion.rs`: fixtures live here, never in the running service.
 
@@ -55,6 +55,73 @@ async fn serve_api(statuses_json: serde_json::Value, status_code: u16) -> (Strin
                         axum::http::StatusCode::from_u16(status_code).unwrap(),
                         axum::Json(body),
                     )
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://127.0.0.1:{port}"), hits)
+}
+
+/// A mock API that rejects either request unless the configured bearer token is
+/// present. Success therefore proves auth is attached to both lookup and status
+/// polling, not merely read from the environment.
+async fn serve_authenticated_api(
+    statuses_json: serde_json::Value,
+    token: String,
+) -> (String, Arc<Hits>) {
+    let hits = Arc::new(Hits::default());
+    let expected = format!("Bearer {token}");
+
+    let lookup_hits = hits.clone();
+    let lookup_auth = expected.clone();
+    let statuses_hits = hits.clone();
+    let app = axum::Router::new()
+        .route(
+            "/api/v1/accounts/lookup",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let hits = lookup_hits.clone();
+                let expected = lookup_auth.clone();
+                async move {
+                    hits.lookup.fetch_add(1, Ordering::SeqCst);
+                    let authorized = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| value == expected);
+                    let status = if authorized {
+                        axum::http::StatusCode::OK
+                    } else {
+                        axum::http::StatusCode::UNAUTHORIZED
+                    };
+                    (
+                        status,
+                        axum::Json(serde_json::json!({ "id": ACCOUNT_ID, "acct": "someone" })),
+                    )
+                }
+            }),
+        )
+        .route(
+            &format!("/api/v1/accounts/{ACCOUNT_ID}/statuses"),
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let hits = statuses_hits.clone();
+                let expected = expected.clone();
+                let body = statuses_json.clone();
+                async move {
+                    hits.statuses.fetch_add(1, Ordering::SeqCst);
+                    let authorized = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| value == expected);
+                    let status = if authorized {
+                        axum::http::StatusCode::OK
+                    } else {
+                        axum::http::StatusCode::UNAUTHORIZED
+                    };
+                    (status, axum::Json(body))
                 }
             }),
         );
@@ -361,6 +428,24 @@ async fn a_named_but_missing_token_env_var_fails_loudly_instead_of_going_anonymo
         0,
         "it must fail before making a request"
     );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_configured_bearer_token_is_sent_to_lookup_and_status_requests() {
+    let dir = scratch("bearer");
+    let token = std::env::var("PATH").expect("the test runner must have PATH");
+    let (base, hits) = serve_authenticated_api(serde_json::json!([]), token).await;
+    let cfg = write_config(&dir, &base, "bearer_token_env = \"PATH\"");
+
+    TruthSocialAdapter::new("truth-acct".into())
+        .poll(&client(), &cfg)
+        .await
+        .unwrap();
+
+    assert_eq!(hits.lookup.load(Ordering::SeqCst), 1);
+    assert_eq!(hits.statuses.load(Ordering::SeqCst), 1);
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

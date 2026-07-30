@@ -1,63 +1,66 @@
 # Vestitor
 
 News **alerting** ingestion for 0DTE index and single-name options. One process,
-one task per source, one normalized event stream. No UI, no browser polling, no
-LLM in the ingestion path, no database.
+one task per source, one normalized event stream and a bundled live browser
+console. No LLM in the ingestion path and no database.
 
-**Phase 1 status: adapters 1 (RSS/Atom) and 3 (Truth Social) complete.**
-Adapter 2 (Hormuz wire keyword filter) is not built — see [Next](#next-adapter-2).
+**Phase 1 status: adapters 1 (RSS/Atom), 2 (keyword-filtered RSS/Atom),
+and 3 (Truth Social) are complete.**
 
 ```sh
 just run                  # start the service
+open http://localhost:8787/
 just probe                # fetch every source once, report what actually works
+just probe-source asml-news
 curl -N localhost:8787/stream
 just check                # fmt + clippy -D warnings + tests
-just web                  # the mock console — synthetic data, see below
+just web                  # debug-mode alias; opens on the same port
 ```
 
 ---
 
 ## Read this first: what is and is not verified
 
-This was built in a sandbox whose egress policy blocks every host except
-package registries. Every source below — every feed URL and the Truth Social
-API — returned `tunnel error: unsuccessful` at the proxy, so **the source list
-has not been confirmed against the live web.**
+The default configuration enables 15 sources that a live probe confirmed
+reachable and parseable on 2026-07-30: NVIDIA, Apple, Microsoft, Google, Google
+DeepMind, Meta, OpenAI, Intel, Broadcom, Micron, and the BIS Federal Register
+query, plus filtered feeds from Al Jazeera, NPR World, Deutsche Welle, and USNI
+News. Another 13 candidate sources remain in the configuration but are disabled
+until they pass a probe from the deployment host.
 
 What that means concretely:
 
 - **Verified:** the full ingestion path — fetch, parse, canonicalize, dedup,
   ticker/topic tagging, scoring, JSONL persistence, restart suppression, SSE
-  fan-out, and all three HTTP routes. Five integration tests
-  (`tests/ingestion.rs`) drive the real adapter over real HTTP against a local
-  server and assert on real output. `just check` passes clean.
-- **Verified:** failure behaviour. With all 24 sources unreachable the service
-  starts, each adapter fails independently, backs off, and `/health` reports
-  `degraded` with a per-adapter error. The stream stays empty. That is the
-  intended "clear failure", not a silent success.
-- **Not verified:** that any given URL in `config/vestitor.toml` is live, still
-  serves RSS, and is not IP-blocked from your VPS; and whether the Truth Social
-  API still answers, needs a token, or has been withdrawn.
+  fan-out, and the HTTP surface. The integration suite drives the real adapter
+  over local HTTP and asserts on persisted and published output.
+- **Verified from this machine:** `vestitor probe` fetched and parsed all 15
+  enabled sources, with non-empty item sets and source timestamps. The
+  keyword-filter adapter is also driven over local HTTP in its integration
+  suite. A different VPS can still encounter host-specific DNS, TLS, or IP
+  filtering.
+- **Not verified:** the disabled feed candidates and credentialed Truth Social
+  access. A live anonymous Truth Social probe on 2026-07-30 reached the API but
+  account lookup returned HTTP 403.
 
 **So the first thing to run on the VPS is `just probe`.** It fetches every
-source once and prints status, item count and the age of the newest entry,
+enabled source once and prints status, item count and the age of the newest entry,
 exiting non-zero if any enabled source is broken:
 
 ```
-SOURCE                       KIND   TIER      MS  ITEMS  RESULT
-nvidia-newsroom              rss       1     412     25  ok  newest 34m ago  [NVIDIA Newsroom]
-truthsocial-realdonaldtrump  truth     1     380     40  ok  newest 6m ago   [@realDonaldTrump id=1077...]
-tsmc-news                    rss       1     180      -  FAIL  HTTP 404 Not Found
+SOURCE            KIND   TIER      MS  ITEMS  RESULT
+microsoft-source  rss       1     421     10  ok  newest 11h ago  [Source]
+nvidia-newsroom   rss       1     416     20  ok  newest 11h ago  [News Releases - NVIDIA Newsroom]
+openai-news       rss       1     516   1055  ok  newest 17h ago  [OpenAI News]
 ```
 
-For Truth Social it exercises both calls the adapter makes — account lookup then
-statuses — so a failure names the step that broke and, on a 401/403, whether a
-token is missing or was rejected.
+Use `just probe-source <id>` to verify one disabled candidate without contacting
+the rest. For Truth Social the probe exercises both calls the adapter makes —
+account lookup then statuses — so a failure names the step that broke and, on a
+401/403, whether a token is missing or was rejected.
 
-Sources most likely to need fixing are flagged in the config comments:
-`tsmc-news`, `asml-news` and `anthropic-news` use the least conventional URL
-shapes, and the Truth Social endpoint is unconfirmed. Editing the list needs no
-rebuild and no restart.
+Disabled candidates are flagged in the config comments. Enable one only after
+its individual probe succeeds. Editing the list needs no rebuild and no restart.
 
 ---
 
@@ -128,6 +131,8 @@ Both are additive; nothing specified was removed or renamed.
 | `GET /stream` | SSE. `event: event` for a new story, `event: update` when an existing one gains a source or a higher score. 15s keep-alive. Slow clients are dropped from the backlog rather than stalling ingest. |
 | `GET /recent?n=100` | Newest first, from the in-memory ring (capped at `recent_capacity`, seeded from JSONL at startup). `n=0` is a 400. Beyond the ring, read `data/events-*.jsonl` directly. |
 | `GET /health` | Per-adapter last-success, error counts, consecutive failures, item/event counters, and latency p50/p95. Plus overall latency against the 30s target. |
+| `GET /config` | Non-secret scoring and source metadata used by the live console. |
+| `GET /` | Bundled live console. Loads `/recent`, then stays current over `/stream`. |
 
 ### Latency
 
@@ -214,7 +219,7 @@ Three files in `config/`, all hot-reloaded.
 | `service.config_reload_secs` | 5 | |
 | `ingest.default_poll_interval_secs` | 30 | Per-feed override: `poll_interval_secs`. |
 | `ingest.http_timeout_secs` | 15 | |
-| `ingest.user_agent` | — | **SEC EDGAR 403s without a real contact address here.** |
+| `ingest.user_agent` | `vestitor/0.1` | Generic identity for public feeds. Override per feed with `headers`; SEC EDGAR requires an operator contact and is disabled by default. |
 | `ingest.backfill_hours` | 12 | Restart window and max entry age. |
 | `ingest.resolve_redirects` | true | First sighting of a URL only. |
 | `ingest.recent_capacity` | 1000 | `/recent` ring size. |
@@ -229,6 +234,14 @@ Three files in `config/`, all hot-reloaded.
 
 Per feed: `id` (unique, keys health and dedup state), `url`, `tier`, `topics`,
 `enabled`, optional `poll_interval_secs`, optional `headers` table.
+
+Per `[[filtered_feeds]]` block: the same fields, plus a required `filter_topic`.
+That value must name a non-empty key in `topics.toml`. Only entries whose title
+or summary matches that topic reach the pipeline, and the filter topic is
+automatically attached to each admitted event. Keyword edits are hot-reloaded;
+the adapter deliberately drops its conditional-GET validators once so the
+current feed body is re-evaluated even if the publisher would otherwise return
+304.
 
 Per `[[truthsocial]]` block:
 
@@ -262,40 +275,35 @@ aliases — short generic ones will fire on unrelated text.
 Same shape. Topics come from keyword matches **unioned with** the feed's
 declared `topics`, which is why a NVIDIA newsroom item is tagged `semis` even
 when the headline never says "semiconductor". The `hormuz` keyword set for
-adapter 2 ships here already, so it tags any source that mentions it.
+adapter 2 is also the admission filter for the four broad news and maritime
+sources.
 
 ---
 
 ## The source list, and why
 
-24 sources: 23 RSS feeds weighted heavily toward primary sources, plus one Truth
-Social account (see [Truth Social](#truth-social-adapter-3)). Latency notes are expected
-publication → feed-visible delay; `/health` reports what is actually observed.
+28 configured sources: 11 enabled ordinary RSS feeds, four enabled
+keyword-filtered RSS feeds, and 13 disabled candidates (12 RSS, one Truth Social
+account). Latency notes are expected publication → feed-visible delay; `/health`
+reports what is actually observed.
 
 **Company newsrooms (tier 1)** — `nvidia-newsroom`, `apple-newsroom`,
 `microsoft-source`, `google-blog`, `google-deepmind`, `meta-newsroom`,
-`amazon-press`. These are the wire itself, not coverage of it; ~1–5 min. NVIDIA
-is the single most market-moving name in this set.
+and `openai-news` are enabled. These are the wire itself, not coverage of it;
+~1–5 min. NVIDIA is the single most market-moving name in this set.
+`amazon-press` and `anthropic-news` remain disabled candidates.
 
-**AI labs (tier 1)** — `openai-news`, `anthropic-news`. Neither is listed, but
-their releases move MSFT, NVDA and the AI complex, which is what is being
-traded.
+**Semiconductor IR (tier 1)** — `intel-newsroom`, `broadcom-ir`, and
+`micron-ir` are enabled. `amd-ir`, `qualcomm-ir`, `ti-ir`, `arm-ir`,
+`applied-materials-ir`, `lam-research-ir`, `asml-news`, and `tsmc-news` remain
+disabled candidates. Most use the shared Q4 Inc
+`/rss/news-releases.xml` shape, but a plausible URL is not enough to enable a
+source without a deployment probe.
 
-**Semiconductor IR (tier 1)** — `amd-ir`, `intel-newsroom`, `broadcom-ir`,
-`micron-ir`, `qualcomm-ir`, `ti-ir`, `arm-ir`, `applied-materials-ir`,
-`lam-research-ir`, `asml-news`, `tsmc-news`. Most run on the Q4 Inc IR platform
-(hence the shared `/rss/news-releases.xml` shape), which publishes the feed from
-the same event that pushes the release — the feed is not behind the newsroom
-page. Specific reasons: Micron for HBM read-through, TI as the analog-cycle
-tell, ASML for Netherlands/China policy, Applied Materials as the first casualty
-of export-control news, TSMC for the monthly revenue release.
-
-**Regulator (tier 1)** — `sec-8k-current` is the EDGAR current-filings Atom
-feed, ~1–3 min from acceptance. It is a firehose across *all* filers, and that
-is deliberate: it is the only source here where a material 8-K is visible before
-any newsroom or wire carries it. The ticker map plus the threshold is what makes
-it usable — unmapped filers score low and are stored without alerting. Set
-`enabled = false` if the volume proves unhelpful; nothing depends on it.
+**Regulator (tier 1)** — `sec-8k-current` is configured but disabled. EDGAR
+requires a User-Agent with a real operator contact; add that header only in the
+deployment config, probe the source, then enable it. It is a firehose across all
+filers, with the ticker map and threshold suppressing unmapped filings.
 
 `federal-register-bis` is BIS, the agency that writes semiconductor export
 controls. **Not intraday** — documents post at 08:45 ET and public-inspection
@@ -303,20 +311,28 @@ copies appear the prior afternoon. It is the primary record for the largest
 policy risk to this book, but treat it as same-day confirmation, never a first
 alert. Polled every 5 min accordingly.
 
-**Trade press (tier 3)** — `semianalysis`, polled every 2 min. Analysis, not
-news. Included as the worked example of how tiering suppresses commentary: on
-its own it scores 0.25 and never alerts; its job is to corroborate a story
-already seen from a primary source.
+**Trade press (tier 3)** — `semianalysis` is configured but disabled because
+the endpoint's newest item was 316 days old during the live probe. If it becomes
+current again, its tier-3 score keeps it from alerting alone; its intended role
+is corroboration.
 
-Deliberately excluded: general-interest aggregators and tech blogs. They repeat
-primary sources minutes later and would mostly generate merges.
+**Filtered geopolitics and shipping (tiers 2–3)** — `aljazeera-all`,
+`npr-world`, and `dw-world` provide broad international coverage;
+`usni-news` adds maritime and naval depth. All four were live-probed on
+2026-07-30. Their full streams are never ingested: adapter 2 admits only entries
+matching the `hormuz` topic in the title or summary. The broad-news sources are
+tier 2; USNI is tier 3 because analysis should corroborate rather than alert on
+source weight alone.
+
+General-interest aggregators and tech blogs remain excluded. Broad news is only
+included where a narrow configured filter prevents the usual stream of repeats.
 
 **Not included, and you should know why:** no paid wire (Bloomberg, Reuters,
 Dow Jones). Those are where a 0DTE-relevant headline genuinely lands first, and
-free RSS from them is either dead or badly delayed. Everything here is a primary
-source publishing on its own schedule. If sub-minute wire latency matters for
-how you trade, that is a paid feed and a different adapter, not a tuning problem
-with this one.
+free RSS from them is either dead or badly delayed. The configured free sources
+publish on their own schedules. If sub-minute wire latency matters for how you
+trade, that is a paid feed and a different adapter, not a tuning problem with
+this one.
 
 ---
 
@@ -326,6 +342,8 @@ with this one.
 src/
   adapters/mod.rs   Adapter trait, PollError, supervisor (spawn, reconcile, backoff)
   adapters/rss.rs   Adapter 1: RSS/Atom with conditional GET
+  adapters/filtered_rss.rs
+                    Adapter 2: RSS/Atom admitted by one topics.toml keyword set
   adapters/truthsocial.rs
                     Adapter 3: one account over the Mastodon-compatible API
   pipeline.rs       resolve → dedup → tag → score → persist → publish
@@ -336,29 +354,33 @@ src/
   store.rs          append-only JSONL, one file per UTC day
   bus.rs            SSE broadcast + /recent ring
   health.rs         per-adapter health + latency percentiles
-  http.rs           /stream /recent /health
-  probe.rs          source-list verification, both kinds
+  http.rs           /stream /recent /health /config + bundled web assets
+  probe.rs          source-list verification, all three kinds
   service.rs        process wiring
 tests/ingestion.rs  adapter 1 end-to-end over real HTTP against a local server
+tests/filtered_rss.rs
+                    adapter 2 filtering + conditional GET over local HTTP
 tests/truthsocial.rs
                     adapter 3 against a local server speaking the Mastodon shape
-web/                mock PWA console, deployed to GitHub Pages (see below)
-scripts/            icon generator and pre-deploy checks for web/
+web/                live PWA console, served by the Rust process
+scripts/            icon generator and static-asset checks for web/
 .github/workflows/pages.yml
-                    builds nothing, uploads web/ to Pages
+                    verifies and publishes the static shell to Pages
 ```
 
-69 tests. The service itself never manufactures an event: test fixtures live in
-`tests/` and are unreachable from `just run`. If the sources are down you get an
-empty stream and a `degraded` health report, not fake data.
+The test suite enforces that the service itself never manufactures an event:
+test fixtures live in `tests/` and are unreachable from `just run`. If the
+sources are down you get an empty stream and a `degraded` health report, not
+fake data.
 
 ---
 
 ## Truth Social (adapter 3)
 
-Built against the **Mastodon-compatible API** — the option with the best
-reliability and the cleanest terms position of the three. Truth Social is a
-Mastodon fork, so it exposes the standard endpoints:
+Built against the **Mastodon-compatible API**, avoiding a third-party bridge or
+web scraper. Truth Social is a Mastodon fork, so the adapter uses the standard
+endpoints below. Operators remain responsible for obtaining authorized access
+and complying with the service terms:
 
 ```
 GET /api/v1/accounts/lookup?acct=<account>   -> the account, for its stable id
@@ -368,11 +390,11 @@ GET /api/v1/accounts/<id>/statuses           -> the posts
 The account id is resolved once and cached for the life of the process; pin
 `account_id` in config to skip even that. Polling is incremental via `since_id`.
 
-**What is not known.** The endpoint was unreachable from the build environment,
-so whether it still answers anonymously, wants a bearer token, or has been
-withdrawn is unverified. `just probe` settles it: it runs both calls and reports
-which one failed and why, distinguishing "needs a token" from "token rejected"
-from "endpoint not found".
+**Current access requirement.** A live probe on 2026-07-30 reached the endpoint,
+but anonymous account lookup returned HTTP 403. Credentialed access remains
+deployment-specific. `just probe-source truthsocial-realdonaldtrump` runs both
+calls and reports which one failed and why, distinguishing "needs a token" from
+"token rejected" from "endpoint not found".
 
 If it wants a token, put the token in an environment variable and name that
 variable via `bearer_token_env`. The token never goes in the config file.
@@ -403,48 +425,32 @@ touching anything else.
 
 ---
 
-## The mock console (GitHub Pages)
+## The live console
 
-The service ships no UI, and this does not change that: `web/` is a **mock** front
-end — a static PWA that shows what an alert console over this stream would look
-like, deployed to GitHub Pages so it can be opened, installed and criticised
-without running anything.
+The service embeds `web/` and serves it on the same loopback listener as the API:
 
 ```sh
-just web          # http://localhost:8080/
-just web-check    # what the deploy is gated on
+just run          # http://localhost:8787/
+just web-check    # validate JavaScript, manifest, service worker and icons
 ```
 
-**Every event it shows is synthetic.** GitHub Pages is static, so there is no
-service to poll: the events are generated in the browser from
-`web/mock/corpus.json`. Headlines are invented, and every link uses the reserved
-`.invalid` TLD so nothing there can resolve or be read as real news. A banner says
-so on every screen. The rule that the service never manufactures an event still
-holds — `web/` is not readable from `just run` and is not served by it.
-
-What is faithful is the part worth reviewing: the event schema field for field,
-the five-component scoring with the shipped weights and threshold, word-boundary
-ticker and topic matching, `event` vs `update` semantics with corroboration that
-can only raise a score, and the `/health` shape including nearest-rank
-percentiles and two deliberately failing sources. Those rules are reimplemented
-in JavaScript alongside the Rust, so **a change to `src/score.rs` or
-`src/enrich.rs` needs the same change in `web/mock.js`** — nothing enforces it.
-What is not simulated: fetching, canonicalization, the dedup index, backoff, hot
-reload, persistence. `web/README.md` has the full split.
-
-It does not talk to a running service, and cannot: a page served over HTTPS
-cannot read `http://localhost:8787`, which also serves no CORS headers. For a
-live stream, use `curl -N localhost:8787/stream` and `just health`.
+The browser loads real persisted events from `/recent`, fetches scoring/source
+metadata from `/config`, refreshes `/health`, and subscribes to `/stream` for
+new and updated stories. The UI does not generate events or duplicate scoring
+rules. If every configured source is down, it honestly shows an empty stream and
+the adapter failures from `/health`.
 
 ### Deployment
 
-`.github/workflows/pages.yml` uploads `web/` as-is — no build step, no
-dependencies. It runs on pushes to `main` that touch `web/`, on pull requests
-(checks only, no deploy), and on demand via **Actions → pages → Run workflow**.
-The deploy is gated on `scripts/verify-web.mjs`: JSON parses, scripts parse as
-modules, every service-worker precache path and manifest icon resolves, no
-root-absolute asset paths (the site lives at `/<repo>/`, so `/app.css` would 404),
-and the committed icons match what `scripts/gen-icons.py` generates.
+`.github/workflows/pages.yml` can still publish the static shell for review, but
+GitHub Pages has no Rust process behind it, so its data requests will report that
+the service is unavailable. The functional app is the copy served by
+`vestitor` at `http://localhost:8787/` (or by the same binary behind your own
+TLS/auth reverse proxy).
+
+The workflow is gated on `scripts/verify-web.mjs`: scripts parse as modules,
+every service-worker precache path and manifest icon resolves, no root-absolute
+asset paths are used, and generated icons are current.
 
 `configure-pages` runs with `enablement: true`, so it points the Pages site at
 the workflow itself and no repository setting has to be flipped by hand. If an
@@ -460,11 +466,17 @@ is what publishes the site.
 
 ---
 
-## Next: adapter 2
+## Adapter 2: Hormuz / shipping disruption
 
-**Hormuz / shipping disruption.** The keyword set already ships in
-`config/topics.toml` under `hormuz` and is live for every source, so any feed
-mentioning it is tagged today. What is missing is the broad wire/geopolitics
-feeds to run it against, plus a filter adapter that only emits items matching the
-keyword set — it slots in behind the same `Adapter` trait as the other two, which
-is now proven to hold a second, quite different source kind.
+The keyword set in `config/topics.toml` under `hormuz` is both normal enrichment
+for every source and adapter 2's allow-list. Each `[[filtered_feeds]]` source
+uses the ordinary RSS fetch/parser—including size limits, backfill cutoff,
+relative-link resolution, permanent HTTP failures, and conditional GET—then
+drops every item whose title and summary miss that set. Matching remains
+case-insensitive, punctuation-normalized, and word-boundary aware.
+
+The four default filtered sources cover broad international reporting and
+maritime-specific reporting without feeding unrelated stories into dedup,
+scoring, storage, or SSE. They are independent supervisor tasks, appear normally
+in `/health` and `/config`, and can be added, changed, disabled, or retargeted
+through hot-reloaded configuration.

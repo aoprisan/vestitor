@@ -5,10 +5,11 @@
 //! backoff, and its own errors. A source that starts 500ing, hangs, or serves
 //! garbage affects nothing but its own task and its own /health row.
 
+pub mod filtered_rss;
 pub mod rss;
 pub mod truthsocial;
 
-use crate::config::{Config, ConfigHandle, FeedConfig, TruthSocialConfig};
+use crate::config::{Config, ConfigHandle, FeedConfig, FilteredFeedConfig, TruthSocialConfig};
 use crate::event::RawItem;
 use crate::health::HealthRegistry;
 use crate::pipeline::Pipeline;
@@ -60,6 +61,7 @@ pub trait Adapter: Send + Sync {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SourceSpec {
     Rss(FeedConfig),
+    FilteredRss(FilteredFeedConfig),
     TruthSocial(TruthSocialConfig),
 }
 
@@ -67,6 +69,7 @@ impl SourceSpec {
     pub fn id(&self) -> &str {
         match self {
             SourceSpec::Rss(f) => &f.id,
+            SourceSpec::FilteredRss(f) => &f.id,
             SourceSpec::TruthSocial(t) => &t.id,
         }
     }
@@ -74,6 +77,7 @@ impl SourceSpec {
     pub fn enabled(&self) -> bool {
         match self {
             SourceSpec::Rss(f) => f.enabled,
+            SourceSpec::FilteredRss(f) => f.enabled,
             SourceSpec::TruthSocial(t) => t.enabled,
         }
     }
@@ -81,6 +85,7 @@ impl SourceSpec {
     pub fn kind(&self) -> SourceKind {
         match self {
             SourceSpec::Rss(_) => SourceKind::Rss,
+            SourceSpec::FilteredRss(_) => SourceKind::FilteredRss,
             SourceSpec::TruthSocial(_) => SourceKind::TruthSocial,
         }
     }
@@ -89,6 +94,7 @@ impl SourceSpec {
     pub fn target(&self) -> String {
         match self {
             SourceSpec::Rss(f) => f.url.clone(),
+            SourceSpec::FilteredRss(f) => f.url.clone(),
             SourceSpec::TruthSocial(t) => format!("{}/@{}", t.base_url, t.account),
         }
     }
@@ -97,6 +103,7 @@ impl SourceSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
     Rss,
+    FilteredRss,
     TruthSocial,
 }
 
@@ -104,6 +111,7 @@ impl SourceKind {
     fn build(self, id: String) -> Box<dyn Adapter> {
         match self {
             SourceKind::Rss => Box::new(rss::RssAdapter::new(id)),
+            SourceKind::FilteredRss => Box::new(filtered_rss::FilteredRssAdapter::new(id)),
             SourceKind::TruthSocial => Box::new(truthsocial::TruthSocialAdapter::new(id)),
         }
     }
@@ -115,6 +123,12 @@ pub fn source_specs(cfg: &Config) -> Vec<SourceSpec> {
         .iter()
         .cloned()
         .map(SourceSpec::Rss)
+        .chain(
+            cfg.filtered_feeds
+                .iter()
+                .cloned()
+                .map(SourceSpec::FilteredRss),
+        )
         .chain(cfg.truthsocial.iter().cloned().map(SourceSpec::TruthSocial))
         .collect()
 }
@@ -354,6 +368,7 @@ mod tests {
                 max_secs: 600,
             },
             feeds: vec![],
+            filtered_feeds: vec![],
             truthsocial: vec![],
             tickers: Default::default(),
             topics: Default::default(),
@@ -434,19 +449,40 @@ mod tests {
             enabled: true,
             headers: Default::default(),
         });
+        c.filtered_feeds.push(FilteredFeedConfig {
+            id: "world-filter".into(),
+            url: "https://example.com/world.xml".into(),
+            filter_topic: "hormuz".into(),
+            tier: 2,
+            topics: vec![],
+            poll_interval_secs: Some(60),
+            enabled: true,
+            headers: Default::default(),
+        });
         c.truthsocial.push(truth("truth-acct", "someone"));
 
         let specs = source_specs(&c);
-        assert_eq!(specs.len(), 2);
+        assert_eq!(specs.len(), 3);
         assert_eq!(specs[0].kind(), SourceKind::Rss);
-        assert_eq!(specs[1].kind(), SourceKind::TruthSocial);
-        assert_eq!(specs[1].id(), "truth-acct");
-        assert_eq!(specs[1].target(), "https://truthsocial.com/@someone");
+        assert_eq!(specs[1].kind(), SourceKind::FilteredRss);
+        assert_eq!(specs[2].kind(), SourceKind::TruthSocial);
+        assert_eq!(specs[2].id(), "truth-acct");
+        assert_eq!(specs[2].target(), "https://truthsocial.com/@someone");
     }
 
     #[test]
     fn source_meta_is_kind_agnostic() {
         let mut c = cfg();
+        c.filtered_feeds.push(FilteredFeedConfig {
+            id: "world-filter".into(),
+            url: "https://example.com/world.xml".into(),
+            filter_topic: "hormuz".into(),
+            tier: 2,
+            topics: vec!["shipping".into()],
+            poll_interval_secs: Some(60),
+            enabled: true,
+            headers: Default::default(),
+        });
         c.truthsocial.push(TruthSocialConfig {
             poll_interval_secs: Some(15),
             tier: 1,
@@ -459,6 +495,14 @@ mod tests {
         assert_eq!(meta.poll_interval, Duration::from_secs(15));
         assert!(meta.enabled);
         assert_eq!(meta.topics, vec!["politics".to_string()]);
+
+        let filtered = c.source_meta("world-filter").unwrap();
+        assert_eq!(filtered.tier, 2);
+        assert_eq!(filtered.poll_interval, Duration::from_secs(60));
+        assert_eq!(
+            filtered.topics,
+            vec!["shipping".to_string(), "hormuz".to_string()]
+        );
         assert!(c.source_meta("nope").is_none());
     }
 }

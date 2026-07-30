@@ -1,20 +1,16 @@
-// Service worker for the mock console.
+// Service worker for the live console.
 //
-// The whole app is a handful of static files plus one JSON corpus, so the
-// strategy is deliberately plain: precache the shell on install, serve it
-// cache-first, and fall back to the cached shell for navigations when offline.
-// Bump CACHE when any precached file changes — the old cache is dropped on
-// activate and the page is told to offer a reload.
+// Only the static shell is cached. API and SSE requests always go to the Rust
+// service so persisted history and health never come from a stale cache.
 
-const CACHE = 'vestitor-mock-v1';
+const CACHE = 'vestitor-live-v1';
 
 const SHELL = [
   './',
   './index.html',
   './app.css',
   './app.js',
-  './mock.js',
-  './mock/corpus.json',
+  './live-service.js',
   './manifest.webmanifest',
   './icons/favicon.svg',
   './icons/icon-192.png',
@@ -44,7 +40,14 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const { request } = event;
-  if (request.method !== 'GET' || new URL(request.url).origin !== self.location.origin) return;
+  const url = new URL(request.url);
+  if (request.method !== 'GET' || url.origin !== self.location.origin) return;
+
+  const apiPaths = ['/config', '/health', '/recent', '/stream'];
+  if (apiPaths.includes(url.pathname)) {
+    event.respondWith(fetch(request));
+    return;
+  }
 
   if (request.mode === 'navigate') {
     // Network first for the document so a deploy is picked up promptly, with the

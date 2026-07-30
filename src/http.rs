@@ -1,12 +1,15 @@
-//! The read-only HTTP surface: /stream, /recent, /health.
+//! The read-only HTTP surface and the bundled alert console.
 
+use crate::adapters::{SourceSpec, source_specs};
 use crate::bus::{Bus, StreamMsg};
 use crate::config::ConfigHandle;
 use crate::health::HealthRegistry;
 use crate::pipeline::Pipeline;
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, Uri, header};
+use axum::response::Response;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::routing::get;
 use chrono::{DateTime, Utc};
@@ -34,10 +37,36 @@ pub struct AppState {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/config", get(presentation_config))
         .route("/health", get(health))
         .route("/recent", get(recent))
         .route("/stream", get(stream))
+        .fallback(web_asset)
         .with_state(state)
+}
+
+async fn presentation_config(State(state): State<AppState>) -> axum::Json<serde_json::Value> {
+    let cfg = state.cfg.load();
+    let sources: Vec<serde_json::Value> = source_specs(&cfg)
+        .into_iter()
+        .filter(SourceSpec::enabled)
+        .map(|source| {
+            let (kind, tier, poll_interval_secs) = source_details(&source, &cfg);
+            json!({
+                "id": source.id(),
+                "kind": kind,
+                "tier": tier,
+                "poll_interval_secs": poll_interval_secs,
+            })
+        })
+        .collect();
+
+    axum::Json(json!({
+        "threshold": cfg.scoring.threshold,
+        "weights": cfg.scoring.weights,
+        "recent_capacity": cfg.ingest.recent_capacity,
+        "sources": sources,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,9 +102,30 @@ async fn recent(
 }
 
 async fn health(State(state): State<AppState>) -> axum::Json<serde_json::Value> {
-    let adapters = state.health.snapshot();
+    let adapter_health = state.health.snapshot();
     let (p50, p95, samples) = state.health.overall_latency();
     let cfg = state.cfg.load();
+    let specs = source_specs(&cfg);
+    let adapters: Vec<serde_json::Value> = adapter_health
+        .iter()
+        .map(|adapter| {
+            let mut value =
+                serde_json::to_value(adapter).expect("AdapterHealth serialization cannot fail");
+            if let Some(source) = specs
+                .iter()
+                .find(|source| source.id() == adapter.id.as_str())
+            {
+                let (kind, tier, poll_interval_secs) = source_details(source, &cfg);
+                let object = value
+                    .as_object_mut()
+                    .expect("AdapterHealth serializes as an object");
+                object.insert("kind".into(), json!(kind));
+                object.insert("tier".into(), json!(tier));
+                object.insert("poll_interval_secs".into(), json!(poll_interval_secs));
+            }
+            value
+        })
+        .collect();
 
     // Counted across every source kind, not just RSS feeds — otherwise this
     // silently under-reports whenever a non-feed adapter is configured.
@@ -87,8 +137,11 @@ async fn health(State(state): State<AppState>) -> axum::Json<serde_json::Value> 
     // has silently stopped delivering is the failure mode that matters here.
     let unhealthy: Vec<&str> = adapters
         .iter()
-        .filter(|a| a.last_success.is_none() || a.consecutive_failures > 0)
-        .map(|a| a.id.as_str())
+        .filter(|adapter| {
+            adapter["last_success"].is_null()
+                || adapter["consecutive_failures"].as_u64().unwrap_or_default() > 0
+        })
+        .filter_map(|adapter| adapter["id"].as_str())
         .collect();
 
     axum::Json(json!({
@@ -113,6 +166,33 @@ async fn health(State(state): State<AppState>) -> axum::Json<serde_json::Value> 
         "stream_subscribers": state.bus.subscriber_count(),
         "adapters": adapters,
     }))
+}
+
+fn source_details(source: &SourceSpec, cfg: &crate::config::Config) -> (&'static str, u8, u64) {
+    match source {
+        SourceSpec::Rss(feed) => (
+            "rss",
+            feed.tier,
+            feed.poll_interval_secs
+                .unwrap_or(cfg.ingest.default_poll_interval_secs)
+                .max(1),
+        ),
+        SourceSpec::FilteredRss(feed) => (
+            "filtered-rss",
+            feed.tier,
+            feed.poll_interval_secs
+                .unwrap_or(cfg.ingest.default_poll_interval_secs)
+                .max(1),
+        ),
+        SourceSpec::TruthSocial(account) => (
+            "truth",
+            account.tier,
+            account
+                .poll_interval_secs
+                .unwrap_or(cfg.ingest.default_poll_interval_secs)
+                .max(1),
+        ),
+    }
 }
 
 async fn stream(
@@ -150,5 +230,68 @@ fn sse_event(msg: &StreamMsg) -> Option<SseEvent> {
             tracing::error!(error = %err, id = %msg.event.id, "failed to serialize event for sse");
             None
         }
+    }
+}
+
+async fn web_asset(uri: Uri) -> Response {
+    let asset = match uri.path() {
+        "/" | "/index.html" => Some((
+            include_bytes!("../web/index.html").as_slice(),
+            "text/html; charset=utf-8",
+        )),
+        "/app.css" => Some((
+            include_bytes!("../web/app.css").as_slice(),
+            "text/css; charset=utf-8",
+        )),
+        "/app.js" => Some((
+            include_bytes!("../web/app.js").as_slice(),
+            "text/javascript; charset=utf-8",
+        )),
+        "/live-service.js" => Some((
+            include_bytes!("../web/live-service.js").as_slice(),
+            "text/javascript; charset=utf-8",
+        )),
+        "/sw.js" => Some((
+            include_bytes!("../web/sw.js").as_slice(),
+            "text/javascript; charset=utf-8",
+        )),
+        "/manifest.webmanifest" => Some((
+            include_bytes!("../web/manifest.webmanifest").as_slice(),
+            "application/manifest+json",
+        )),
+        "/icons/favicon.svg" => Some((
+            include_bytes!("../web/icons/favicon.svg").as_slice(),
+            "image/svg+xml",
+        )),
+        "/icons/icon-192.png" => Some((
+            include_bytes!("../web/icons/icon-192.png").as_slice(),
+            "image/png",
+        )),
+        "/icons/icon-512.png" => Some((
+            include_bytes!("../web/icons/icon-512.png").as_slice(),
+            "image/png",
+        )),
+        "/icons/icon-maskable-512.png" => Some((
+            include_bytes!("../web/icons/icon-maskable-512.png").as_slice(),
+            "image/png",
+        )),
+        "/icons/apple-touch-icon.png" => Some((
+            include_bytes!("../web/icons/apple-touch-icon.png").as_slice(),
+            "image/png",
+        )),
+        _ => None,
+    };
+
+    match asset {
+        Some((bytes, content_type)) => Response::builder()
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(Body::from(bytes))
+            .expect("static asset response is valid"),
+        None => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Body::from("not found"))
+            .expect("not-found response is valid"),
     }
 }

@@ -7,7 +7,7 @@
 //! that will actually be polling it, rather than assumed.
 
 use crate::adapters::{SourceSpec, source_specs};
-use crate::config::{Config, FeedConfig, TruthSocialConfig};
+use crate::config::{Config, FeedConfig, FilteredFeedConfig, TruthSocialConfig};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use std::time::{Duration, Instant};
@@ -36,18 +36,18 @@ impl Outcome {
     }
 }
 
-pub async fn run(cfg: &Config, include_disabled: bool) -> Result<()> {
-    let sources: Vec<SourceSpec> = source_specs(cfg)
-        .into_iter()
-        .filter(|s| include_disabled || s.enabled())
-        .collect();
+pub async fn run(cfg: &Config, include_disabled: bool, selected_ids: &[String]) -> Result<()> {
+    let sources = select_sources(cfg, include_disabled, selected_ids)?;
 
     if sources.is_empty() {
-        println!("no sources configured (use --all to include disabled ones)");
+        println!("no sources selected (use --all to include disabled ones)");
         return Ok(());
     }
 
     let client = reqwest::Client::builder()
+        // Match the running service exactly; otherwise `probe` can report a
+        // different connectivity result from the fetchers it is validating.
+        .no_proxy()
         .user_agent(cfg.ingest.user_agent.clone())
         .timeout(Duration::from_secs(cfg.ingest.http_timeout_secs.max(1)))
         .redirect(reqwest::redirect::Policy::limited(5))
@@ -67,6 +67,11 @@ pub async fn run(cfg: &Config, include_disabled: bool) -> Result<()> {
             let started = Instant::now();
             let (kind, tier, outcome) = match &spec {
                 SourceSpec::Rss(feed) => ("rss", feed.tier, probe_feed(&client, feed).await),
+                SourceSpec::FilteredRss(feed) => (
+                    "filter",
+                    feed.tier,
+                    probe_filtered_feed(&client, feed).await,
+                ),
                 SourceSpec::TruthSocial(account) => (
                     "truth",
                     account.tier,
@@ -143,6 +148,108 @@ pub async fn run(cfg: &Config, include_disabled: bool) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn select_sources(
+    cfg: &Config,
+    include_disabled: bool,
+    selected_ids: &[String],
+) -> Result<Vec<SourceSpec>> {
+    filter_sources(source_specs(cfg), include_disabled, selected_ids)
+}
+
+fn filter_sources(
+    all: Vec<SourceSpec>,
+    include_disabled: bool,
+    selected_ids: &[String],
+) -> Result<Vec<SourceSpec>> {
+    if selected_ids.is_empty() {
+        return Ok(all
+            .into_iter()
+            .filter(|source| include_disabled || source.enabled())
+            .collect());
+    }
+
+    let selected: std::collections::HashSet<&str> =
+        selected_ids.iter().map(String::as_str).collect();
+    let known: std::collections::HashSet<&str> = all.iter().map(SourceSpec::id).collect();
+    let mut unknown: Vec<&str> = selected.difference(&known).copied().collect();
+    unknown.sort_unstable();
+    anyhow::ensure!(
+        unknown.is_empty(),
+        "unknown source id(s): {}",
+        unknown.join(", ")
+    );
+
+    Ok(all
+        .into_iter()
+        .filter(|source| selected.contains(source.id()))
+        .collect())
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn feed(id: &str, enabled: bool) -> SourceSpec {
+        SourceSpec::Rss(FeedConfig {
+            id: id.to_string(),
+            url: format!("https://example.com/{id}.xml"),
+            tier: 1,
+            topics: vec![],
+            poll_interval_secs: None,
+            enabled,
+            headers: Default::default(),
+        })
+    }
+
+    #[test]
+    fn default_selection_only_includes_enabled_sources() {
+        let selected = filter_sources(
+            vec![feed("enabled", true), feed("disabled", false)],
+            false,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id(), "enabled");
+    }
+
+    #[test]
+    fn named_selection_can_probe_a_disabled_source() {
+        let selected = filter_sources(
+            vec![feed("enabled", true), feed("disabled", false)],
+            false,
+            &["disabled".to_string()],
+        )
+        .unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id(), "disabled");
+    }
+
+    #[test]
+    fn named_selection_rejects_unknown_ids_before_network_requests() {
+        let err =
+            filter_sources(vec![feed("known", true)], false, &["missing".to_string()]).unwrap_err();
+        assert_eq!(err.to_string(), "unknown source id(s): missing");
+    }
+}
+
+async fn probe_filtered_feed(client: &reqwest::Client, feed: &FilteredFeedConfig) -> Outcome {
+    let endpoint = FeedConfig {
+        id: feed.id.clone(),
+        url: feed.url.clone(),
+        tier: feed.tier,
+        topics: feed.topics.clone(),
+        poll_interval_secs: feed.poll_interval_secs,
+        enabled: feed.enabled,
+        headers: feed.headers.clone(),
+    };
+    let mut outcome = probe_feed(client, &endpoint).await;
+    if let Outcome::Ok { detail, .. } = &mut outcome {
+        detail.push_str(&format!("; filter={}", feed.filter_topic));
+    }
+    outcome
 }
 
 /// reqwest's Display stops at the top layer ("error sending request"), which

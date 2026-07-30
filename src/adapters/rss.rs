@@ -11,6 +11,7 @@ use crate::normalize::html_to_text;
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -26,14 +27,14 @@ struct CondGet {
 
 pub struct RssAdapter {
     id: String,
-    cond: Mutex<CondGet>,
+    poller: FeedPoller,
 }
 
 impl RssAdapter {
     pub fn new(id: String) -> Self {
         Self {
             id,
-            cond: Mutex::new(CondGet::default()),
+            poller: FeedPoller::default(),
         }
     }
 }
@@ -53,15 +54,43 @@ impl Adapter for RssAdapter {
             .feed(&self.id)
             .ok_or_else(|| permanent(anyhow!("feed {:?} is no longer in config", self.id)))?;
 
+        self.poller
+            .poll(&self.id, &feed.url, &feed.headers, client, cfg)
+            .await
+    }
+}
+
+/// Shared HTTP and parsing machinery for the ordinary and keyword-filtered RSS
+/// adapters. Each adapter instance owns one poller so conditional validators
+/// never leak between source ids.
+#[derive(Default)]
+pub(super) struct FeedPoller {
+    cond: Mutex<CondGet>,
+}
+
+impl FeedPoller {
+    pub(super) fn reset_validators(&self) {
+        let mut cond = self.cond.lock().unwrap_or_else(|e| e.into_inner());
+        *cond = CondGet::default();
+    }
+
+    pub(super) async fn poll(
+        &self,
+        id: &str,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        client: &reqwest::Client,
+        cfg: &Config,
+    ) -> Result<Vec<RawItem>, PollError> {
         let mut request = client
-            .get(&feed.url)
+            .get(url)
             .timeout(Duration::from_secs(cfg.ingest.http_timeout_secs.max(1)))
             .header(
                 reqwest::header::ACCEPT,
                 "application/atom+xml, application/rss+xml, application/xml;q=0.9, */*;q=0.8",
             );
 
-        for (name, value) in &feed.headers {
+        for (name, value) in headers {
             request = request.header(name.as_str(), value.as_str());
         }
         {
@@ -74,18 +103,15 @@ impl Adapter for RssAdapter {
             }
         }
 
-        let response = request
-            .send()
-            .await
-            .with_context(|| format!("GET {}", feed.url))?;
+        let response = request.send().await.with_context(|| format!("GET {url}"))?;
         let status = response.status();
 
         if status == reqwest::StatusCode::NOT_MODIFIED {
-            tracing::debug!(adapter = %self.id, "304 not modified");
+            tracing::debug!(adapter = id, "304 not modified");
             return Ok(Vec::new());
         }
         if !status.is_success() {
-            let err = anyhow!("GET {} returned HTTP {}", feed.url, status);
+            let err = anyhow!("GET {url} returned HTTP {status}");
             // A feed that rejects us or has been withdrawn will not recover on a
             // retry loop; surface it once and stop hammering it.
             return Err(match status.as_u16() {
@@ -112,7 +138,7 @@ impl Adapter for RssAdapter {
         let body = response
             .bytes()
             .await
-            .with_context(|| format!("reading body of {}", feed.url))?;
+            .with_context(|| format!("reading body of {url}"))?;
         if body.len() > MAX_BODY_BYTES {
             return Err(PollError::from(anyhow!(
                 "feed body of {} bytes exceeds the {MAX_BODY_BYTES} byte limit",
@@ -121,7 +147,7 @@ impl Adapter for RssAdapter {
         }
 
         let parsed = feed_rs::parser::parse(body.as_ref())
-            .with_context(|| format!("parsing feed body from {}", feed.url))?;
+            .with_context(|| format!("parsing feed body from {url}"))?;
 
         // Only remember the validators once the body actually parsed. Caching
         // them after a parse failure would turn one bad response into a

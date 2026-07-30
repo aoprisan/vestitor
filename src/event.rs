@@ -51,8 +51,10 @@ impl Event {
     }
 }
 
-/// What an adapter hands to the pipeline. Deliberately dumb: no scoring, no
-/// topic matching, no canonicalization. Adapters fetch and parse, nothing more.
+/// What an adapter hands to the pipeline. Deliberately dumb: no scoring,
+/// enrichment metadata, or canonicalization. Adapter 2 consults topic keywords
+/// only to decide whether a broad-feed item is admitted; the pipeline still
+/// performs the actual topic tagging for every item.
 #[derive(Debug, Clone)]
 pub struct RawItem {
     pub title: String,

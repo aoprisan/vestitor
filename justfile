@@ -3,12 +3,14 @@ config := "config/vestitor.toml"
 _default:
     @just --list
 
-# Run the ingestion service.
+# Run the ingestion service and bundled live console.
 run:
+    @echo "http://localhost:8787/"
     cargo run --release -- --config {{config}} run
 
 # Run in debug with verbose logging.
 dev:
+    @echo "http://localhost:8787/"
     RUST_LOG=vestitor=debug,warn cargo run -- --config {{config}} run
 
 # Format, lint and test. This is the gate.
@@ -22,14 +24,18 @@ fmt:
 fmt-check:
     cargo fmt --check
 
-# Fetch every enabled feed once and report what actually works.
-# Exits non-zero if any enabled feed is unreachable or unparseable.
+# Fetch every enabled source once and report what actually works.
+# Exits non-zero if any enabled source is unreachable or unparseable.
 probe:
     cargo run --release -- --config {{config}} probe
 
 # Probe including feeds marked enabled = false.
 probe-all:
     cargo run --release -- --config {{config}} probe --all
+
+# Probe one source, including a disabled source, before enabling it.
+probe-source source:
+    cargo run --release -- --config {{config}} probe --source {{source}}
 
 # Live event stream.
 stream port="8787":
@@ -42,15 +48,10 @@ health port="8787":
 recent n="20" port="8787":
     curl -s "localhost:{{port}}/recent?n={{n}}" | python3 -m json.tool
 
-# --- mock PWA console (web/, deployed to GitHub Pages) ----------------------
+# Start the real service-backed console (alias kept for discoverability).
+web: dev
 
-# Serve the mock console locally. Needs a server, not file://, for the service
-# worker and ES modules.
-web port="8080":
-    @echo "http://localhost:{{port}}/"
-    python3 -m http.server {{port}} --directory web
-
-# The checks the pages workflow runs before deploying.
+# Validate the bundled static assets.
 web-check:
     node scripts/verify-web.mjs
     python3 scripts/gen-icons.py --check

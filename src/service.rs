@@ -9,6 +9,10 @@ use std::time::Duration;
 
 pub fn build_client(cfg: &config::Config) -> Result<reqwest::Client> {
     reqwest::Client::builder()
+        // Source polling is direct. On macOS reqwest's system-proxy discovery
+        // can select a stale GUI proxy even when command-line networking works,
+        // making every unrelated feed time out in lockstep.
+        .no_proxy()
         .user_agent(cfg.ingest.user_agent.clone())
         .timeout(Duration::from_secs(cfg.ingest.http_timeout_secs.max(1)))
         .redirect(reqwest::redirect::Policy::limited(5))
@@ -74,7 +78,10 @@ pub async fn run(paths: config::ConfigPaths, initial: config::Config) -> Result<
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .with_context(|| format!("binding {bind}"))?;
-    tracing::info!(addr = %listener.local_addr()?, "listening: GET /stream /recent /health");
+    tracing::info!(
+        addr = %listener.local_addr()?,
+        "listening: console /, API /stream /recent /health /config"
+    );
 
     axum::serve(listener, http::router(state))
         .with_graceful_shutdown(shutdown_signal())
@@ -104,6 +111,7 @@ async fn watch_config(paths: config::ConfigPaths, cfg: config::ConfigHandle, int
             Ok(new) => {
                 tracing::info!(
                     feeds = new.feeds.iter().filter(|f| f.enabled).count(),
+                    filtered_feeds = new.filtered_feeds.iter().filter(|f| f.enabled).count(),
                     tickers = new.tickers.len(),
                     topics = new.topics.len(),
                     threshold = new.scoring.threshold,

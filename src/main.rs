@@ -18,7 +18,7 @@ struct Cli {
 enum Command {
     /// Run the ingestion service and HTTP surface.
     Run,
-    /// Fetch every configured feed once and report what actually works.
+    /// Fetch every configured source once and report what actually works.
     ///
     /// Use this to validate a feed list before trusting it: it reports HTTP
     /// status, parse result, item count and the age of the newest entry per
@@ -27,6 +27,10 @@ enum Command {
         /// Include feeds marked `enabled = false`.
         #[arg(long)]
         all: bool,
+        /// Probe only this source id. Repeat to check a small set. Named
+        /// sources are probed even when disabled.
+        #[arg(long = "source")]
+        sources: Vec<String>,
     },
 }
 
@@ -47,6 +51,6 @@ async fn main() -> Result<()> {
 
     match cli.command.unwrap_or(Command::Run) {
         Command::Run => service::run(paths, initial).await,
-        Command::Probe { all } => probe::run(&initial, all).await,
+        Command::Probe { all, sources } => probe::run(&initial, all, &sources).await,
     }
 }

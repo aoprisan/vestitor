@@ -30,6 +30,8 @@ pub struct Config {
     #[serde(default)]
     pub feeds: Vec<FeedConfig>,
     #[serde(default)]
+    pub filtered_feeds: Vec<FilteredFeedConfig>,
+    #[serde(default)]
     pub truthsocial: Vec<TruthSocialConfig>,
 
     /// Loaded from tickers.toml, merged in at load time.
@@ -54,8 +56,8 @@ pub struct IngestConfig {
     pub default_poll_interval_secs: u64,
     #[serde(default = "d_timeout")]
     pub http_timeout_secs: u64,
-    /// Sent on every outbound request. SEC EDGAR *requires* a real contact
-    /// address here and will 403 you without one.
+    /// Default identity sent on outbound requests. Sources can override it in
+    /// their headers; SEC EDGAR requires such an override with a real contact.
     pub user_agent: String,
     #[serde(default = "d_backfill")]
     pub backfill_hours: i64,
@@ -125,6 +127,30 @@ pub struct FeedConfig {
     #[serde(default = "d_true")]
     pub enabled: bool,
     /// Per-feed request headers, merged over the defaults.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+/// An RSS/Atom source whose broad stream is reduced to entries matching one
+/// configured topic. This keeps high-volume world-news feeds out of the shared
+/// pipeline unless they contain a signal the service was explicitly asked to
+/// watch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FilteredFeedConfig {
+    pub id: String,
+    pub url: String,
+    /// Topic key from topics.toml. Its aliases are the adapter's allow-list.
+    pub filter_topic: String,
+    /// 1 = primary, 2 = wire/broad news, 3 = trade press.
+    #[serde(default = "d_tier")]
+    pub tier: u8,
+    /// Additional static source topics. The filter topic is added automatically.
+    #[serde(default)]
+    pub topics: Vec<String>,
+    #[serde(default)]
+    pub poll_interval_secs: Option<u64>,
+    #[serde(default = "d_true")]
+    pub enabled: bool,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
 }
@@ -306,6 +332,33 @@ fn validate(cfg: &Config) -> Result<()> {
         url::Url::parse(&feed.url)
             .with_context(|| format!("feed {:?} has an unparseable url {:?}", feed.id, feed.url))?;
     }
+    for feed in &cfg.filtered_feeds {
+        anyhow::ensure!(
+            seen.insert(feed.id.as_str()),
+            "duplicate source id {:?} — ids must be unique, they key health and dedup state",
+            feed.id
+        );
+        url::Url::parse(&feed.url).with_context(|| {
+            format!(
+                "filtered feed {:?} has an unparseable url {:?}",
+                feed.id, feed.url
+            )
+        })?;
+        anyhow::ensure!(
+            cfg.topics.contains_key(&feed.filter_topic),
+            "filtered feed {:?} references unknown topic {:?}",
+            feed.id,
+            feed.filter_topic
+        );
+        anyhow::ensure!(
+            cfg.topics
+                .get(&feed.filter_topic)
+                .is_some_and(|aliases| aliases.iter().any(|alias| !alias.trim().is_empty())),
+            "filtered feed {:?} topic {:?} has no usable keywords",
+            feed.id,
+            feed.filter_topic
+        );
+    }
     for account in &cfg.truthsocial {
         anyhow::ensure!(
             seen.insert(account.id.as_str()),
@@ -351,6 +404,10 @@ impl Config {
         self.feeds.iter().find(|f| f.id == id)
     }
 
+    pub fn filtered_feed(&self, id: &str) -> Option<&FilteredFeedConfig> {
+        self.filtered_feeds.iter().find(|f| f.id == id)
+    }
+
     pub fn truthsocial(&self, id: &str) -> Option<&TruthSocialConfig> {
         self.truthsocial.iter().find(|t| t.id == id)
     }
@@ -370,6 +427,18 @@ impl Config {
             return Some(SourceMeta {
                 tier: feed.tier,
                 topics: feed.topics.clone(),
+                poll_interval: self.interval(feed.poll_interval_secs),
+                enabled: feed.enabled,
+            });
+        }
+        if let Some(feed) = self.filtered_feed(id) {
+            let mut topics = feed.topics.clone();
+            if !topics.contains(&feed.filter_topic) {
+                topics.push(feed.filter_topic.clone());
+            }
+            return Some(SourceMeta {
+                tier: feed.tier,
+                topics,
                 poll_interval: self.interval(feed.poll_interval_secs),
                 enabled: feed.enabled,
             });

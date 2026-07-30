@@ -1,22 +1,16 @@
-# web/ — mock console (PWA)
+# web/ — live console (PWA)
 
-A static, installable front end for the alert stream, deployed to GitHub Pages by
-[`.github/workflows/pages.yml`](../.github/workflows/pages.yml).
-
-**Every event it shows is synthetic.** Pages serves static files only, so there is
-no vestitor process to poll: `mock.js` generates events in the browser from
-[`mock/corpus.json`](mock/corpus.json). Headlines are invented and every URL uses
-the reserved `.invalid` TLD, so nothing here can resolve or be mistaken for real
-news. The service itself never manufactures an event — that property is not
-weakened by this directory, which the service cannot read and does not serve.
+An installable front end for the real Vestitor alert stream. The Rust binary
+embeds these files and serves them from the same origin as its HTTP API.
 
 ```sh
-just web          # http://localhost:8080/
-just web-check    # the checks the workflow gates the deploy on
+just run          # http://localhost:8787/
+just web-check    # static asset and icon checks
 ```
 
-A server is required rather than opening `index.html` directly: ES modules and
-the service worker both need an origin.
+Opening `index.html` directly or serving `web/` with a standalone static server
+does not provide data. Run the Vestitor process so `/config`, `/recent`,
+`/health`, and `/stream` are available.
 
 ## Files
 
@@ -25,37 +19,24 @@ the service worker both need an origin.
 | `index.html` | app shell: three views (Stream, Health, About) |
 | `app.css` | dark-first theme with a light scheme, no framework |
 | `app.js` | rendering, filters, score-breakdown dialog, PWA plumbing |
-| `mock.js` | stands in for `/stream`, `/recent` and `/health` |
-| `mock/corpus.json` | sources, ticker/topic maps, scoring config, story corpus |
+| `live-service.js` | loads history/health/config and maintains the live SSE connection |
 | `sw.js` | precaches the shell; cache-first, network-first for navigations |
 | `manifest.webmanifest` | install metadata |
 | `icons/` | generated — see `scripts/gen-icons.py`, not hand-edited |
 
-No build step, no dependencies, no bundler. Paths are relative throughout because
-the site is served from `/<repo>/`, not from the domain root.
+There is no build step, dependency or bundler.
 
-## What tracks the Rust, and what does not
+## Data flow
 
-Reimplemented here to match the service, so the UI explains a score the same way
-`/stream` would:
+The browser:
 
-- the event schema, including `sources` and `score_parts`
-- scoring (`src/score.rs`): five weighted components, the shipped weights, and
-  `threshold = 0.62`
-- ticker/topic matching (`src/enrich.rs`): word-boundary aware,
-  punctuation-insensitive, unioned with the source's declared topics
-- latency and percentiles (`src/health.rs`): nearest-rank, source-supplied
-  timestamps only, no timestamp means excluded rather than zero
-- stream semantics: `event` for a new story, `update` when one gains a source or a
-  higher score; corroboration never lowers a score or retracts an alert
+- reads persisted, newest-first events from `/recent`
+- reads the score threshold, weights and source metadata from `/config`
+- refreshes `/health` every ten seconds
+- subscribes to `/stream` and merges `event` and `update` messages by event id
 
-Not simulated: fetching, conditional GET, redirect resolution, URL
-canonicalization, the three-tier dedup index (corroboration is scripted in the
-corpus), hot config reload, backoff curves, JSONL persistence.
-
-If the scoring weights or the matching rules change in `src/`, the mirrored copies
-in `mock.js` need the same change — they are duplicated deliberately (no
-WASM build, no shared runtime) and nothing enforces the correspondence.
+All fetching, normalization, matching, deduplication, scoring and persistence
+remain in Rust. JavaScript only renders the event schema it receives.
 
 ## Regenerating the icons
 

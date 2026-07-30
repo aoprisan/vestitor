@@ -460,6 +460,57 @@ async fn http_surface_serves_recent_health_and_a_live_stream() {
         health["latency"]
     );
     assert_eq!(health["adapters"][0]["id"], "test-newsroom");
+    assert_eq!(health["adapters"][0]["kind"], "rss");
+    assert_eq!(health["adapters"][0]["tier"], 1);
+    assert_eq!(health["adapters"][0]["poll_interval_secs"], 30);
+
+    let presentation_config: serde_json::Value = http
+        .get(format!("{base}/config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(presentation_config["threshold"], 0.62);
+    assert_eq!(presentation_config["weights"]["ticker_match"], 0.25);
+    assert_eq!(presentation_config["sources"][0]["id"], "test-newsroom");
+    assert_eq!(presentation_config["sources"][0]["kind"], "rss");
+
+    let console = http.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(console.status(), 200);
+    assert_eq!(
+        console
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap(),
+        "text/html; charset=utf-8"
+    );
+    let console_html = console.text().await.unwrap();
+    assert!(console_html.contains("Vestitor — live alert console"));
+    assert!(console_html.contains("./app.js"));
+
+    let live_client = http
+        .get(format!("{base}/live-service.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live_client.status(), 200);
+    assert_eq!(
+        live_client
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap(),
+        "text/javascript; charset=utf-8"
+    );
+    assert!(live_client.text().await.unwrap().contains("EventSource"));
+
+    let missing = http
+        .get(format!("{base}/not-a-real-asset"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
 
     // A bad query is rejected rather than silently coerced.
     let bad = http.get(format!("{base}/recent?n=0")).send().await.unwrap();

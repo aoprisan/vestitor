@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <title>Vestitor — alert console (mock)</title>
+    <title>Vestitor — live alert console</title>
     <meta
       name="description"
-      content="Mock PWA console for Vestitor, a news-alerting ingestion service for 0DTE index and single-name options. Synthetic data only."
+      content="Live console for Vestitor, a news-alerting ingestion service for 0DTE index and single-name options."
     />
     <meta name="color-scheme" content="dark light" />
     <meta name="theme-color" content="#0b0f14" media="(prefers-color-scheme: dark)" />
@@ -19,9 +19,9 @@
     <link rel="stylesheet" href="./app.css" />
   </head>
   <body>
-    <div class="mockbar" role="note">
-      <strong>MOCK</strong>
-      <span>Synthetic events, generated in the browser. Not real news, no live feeds, no backend.</span>
+    <div class="livebar" role="note">
+      <strong>LIVE DATA</strong>
+      <span>Fetched and normalized by the local Vestitor service from configured sources.</span>
     </div>
 
     <header class="topbar">
@@ -33,8 +33,8 @@
         </div>
       </div>
       <div class="topbar-right">
-        <span id="conn" class="pill pill-live" title="Mock stream state">
-          <span class="dot"></span><span id="conn-label">live</span>
+        <span id="conn" class="pill pill-paused" title="Live stream state">
+          <span class="dot"></span><span id="conn-label">connecting</span>
         </span>
         <span id="status" class="pill" title="Overall service status">—</span>
         <button id="install" class="btn" hidden>Install</button>
@@ -113,57 +113,45 @@
         <div class="panel prose">
           <h2>What this is</h2>
           <p>
-            A front-end mock of an alert console for
+            The live console for
             <a href="https://github.com/aoprisan/vestitor">vestitor</a>, a news-alerting ingestion
-            service for 0DTE index and single-name options. The real service is a Rust process that
-            polls two dozen primary sources and serves <code>/stream</code> (SSE),
-            <code>/recent</code> and <code>/health</code> on loopback. It ships no UI.
+            service for 0DTE index and single-name options. The Rust process polls the configured
+            primary sources, normalizes their stories, and serves this interface and its data from
+            one local origin.
           </p>
           <p>
-            This page is deployed to GitHub Pages by
-            <code>.github/workflows/pages.yml</code>. Pages is static, so there is no service to
-            talk to: <strong>every event here is synthetic</strong>, generated in the browser from
-            <code>web/mock/corpus.json</code>. Headlines are invented, and every link uses the
-            reserved <code>.invalid</code> TLD so nothing can resolve or be mistaken for real news.
+            On startup the console loads persisted history from <code>/recent</code>, reads
+            operational status from <code>/health</code>, and then stays current through the
+            <code>/stream</code> server-sent event connection. Headlines and links shown here come
+            from the configured external sources; the browser does not generate stories.
           </p>
 
-          <h2>What is faithful to the real thing</h2>
+          <h2>How data is processed</h2>
           <ul>
-            <li>The event schema, field for field, including <code>sources</code> and <code>score_parts</code>.</li>
+            <li>Each adapter fetches and parses its source independently, with conditional requests and isolated backoff.</li>
             <li>
-              Scoring: the same five weighted components and the shipped weights and
-              <code>threshold = 0.62</code>, so the calibration in the README holds here too.
+              The shared pipeline canonicalizes, enriches, deduplicates, scores, persists and
+              publishes every accepted story.
             </li>
-            <li>Ticker and topic matching: word-boundary aware, punctuation-insensitive, unioned with the source's declared topics.</li>
             <li>
               Stream semantics: <code>event</code> for a new story, <code>update</code> when an
               existing one gains a source or a higher score. Corroboration raises the score and never
               retracts an alert.
             </li>
             <li>Latency is measured only from source-supplied timestamps; items without one are excluded, not counted as zero.</li>
-            <li><code>/health</code> shape, including nearest-rank percentiles and two deliberately failing sources.</li>
           </ul>
 
-          <h2>What is not simulated</h2>
-          <ul>
-            <li>Fetching, conditional GET, redirect resolution and URL canonicalization.</li>
-            <li>The three-tier dedup index — corroboration is scripted in the corpus, not derived from title similarity.</li>
-            <li>Hot config reload, adapter backoff curves, JSONL persistence.</li>
-          </ul>
-
-          <h2>Pointing it at a real service</h2>
+          <h2>Run locally</h2>
           <p>
-            Nothing here talks to <code>localhost:8787</code>: a page served over HTTPS cannot read a
-            plain-HTTP local endpoint that also has no CORS headers. To watch a live stream, run the
-            service and use the endpoints directly:
+            Start the service from the repository and open its URL. The UI and API share port
+            <code>8787</code>:
           </p>
           <pre><code>just run
-curl -N localhost:8787/stream
-just health</code></pre>
+open http://localhost:8787/</code></pre>
           <h2>Offline</h2>
           <p>
-            Installable and offline-capable: a service worker precaches the app shell and the mock
-            corpus, so the console opens and keeps generating events with no network.
+            The app shell is installable and cached for offline loading. Real event data still
+            requires the local Vestitor process and its source connectivity.
             <span id="sw-state" class="note"></span>
           </p>
         </div>

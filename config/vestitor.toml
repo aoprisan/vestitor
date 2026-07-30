@@ -18,9 +18,10 @@ config_reload_secs = 5
 default_poll_interval_secs = 30
 http_timeout_secs = 15
 
-# SEC EDGAR REQUIRES a declared contact address and will 403 requests without
-# one. Put a real address here.
-user_agent = "vestitor/0.1 (+aoprisan@gmail.com)"
+# Generic identity used by the verified public feeds below. SEC EDGAR requires
+# an operator-specific contact address, so its feed stays disabled until its
+# per-feed User-Agent is configured (see that source's comments).
+user_agent = "vestitor/0.1"
 
 # On startup, JSONL from this window rebuilds the dedup index, and feed entries
 # older than this are ignored. Together these make a restart quiet.
@@ -90,10 +91,11 @@ topics = ["bigtech"]
 
 [[feeds]]
 id = "microsoft-source"
-url = "https://news.microsoft.com/feed/"
+url = "https://news.microsoft.com/source/feed/"
 tier = 1
 topics = ["bigtech", "ai"]
 # latency: ~2-5 min. WordPress-backed; announcements land here before pickup.
+# The older site-root /feed/ endpoint still parses but stopped updating in 2025.
 
 [[feeds]]
 id = "google-blog"
@@ -121,7 +123,9 @@ id = "amazon-press"
 url = "https://press.aboutamazon.com/rss/news-releases.xml"
 tier = 1
 topics = ["bigtech"]
+enabled = false
 # latency: ~1-3 min. Q4 Inc IR platform, same pipe as the official release.
+# Disabled by default: this endpoint could not be independently verified.
 
 [[feeds]]
 id = "openai-news"
@@ -136,8 +140,10 @@ id = "anthropic-news"
 url = "https://www.anthropic.com/rss.xml"
 tier = 1
 topics = ["ai"]
+enabled = false
 # latency: minutes. Same rationale as OpenAI. Feed path is the least certain in
-# this list — confirm with `just probe`.
+# this list. Enable only after `just probe-source anthropic-news` confirms it
+# from the deployment host.
 
 # --- Semiconductors: investor relations -------------------------------------
 # Most of these run on the Q4 Inc IR platform, hence the shared URL shape. That
@@ -149,7 +155,9 @@ id = "amd-ir"
 url = "https://ir.amd.com/rss/news-releases.xml"
 tier = 1
 topics = ["semis", "ai"]
+enabled = false
 # latency: ~1-3 min.
+# Disabled until the deployment host verifies the Q4 endpoint.
 
 [[feeds]]
 id = "intel-newsroom"
@@ -177,51 +185,64 @@ id = "qualcomm-ir"
 url = "https://investor.qualcomm.com/rss/news-releases.xml"
 tier = 1
 topics = ["semis"]
+enabled = false
 # latency: ~1-3 min.
+# Disabled until the deployment host verifies the Q4 endpoint.
 
 [[feeds]]
 id = "ti-ir"
 url = "https://investor.ti.com/rss/news-releases.xml"
 tier = 1
 topics = ["semis"]
+enabled = false
 # latency: ~1-3 min. TI's guidance is the standard analog-cycle tell.
+# Disabled until the deployment host verifies the Q4 endpoint.
 
 [[feeds]]
 id = "arm-ir"
 url = "https://investors.arm.com/rss/news-releases.xml"
 tier = 1
 topics = ["semis", "ai"]
+enabled = false
 # latency: ~1-3 min.
+# Disabled until the deployment host verifies the Q4 endpoint.
 
 [[feeds]]
 id = "applied-materials-ir"
 url = "https://ir.appliedmaterials.com/rss/news-releases.xml"
 tier = 1
 topics = ["semis"]
+enabled = false
 # latency: ~1-3 min. WFE spend, and the first casualty of export-control news.
+# Disabled by default: public verification received HTTP 403.
 
 [[feeds]]
 id = "lam-research-ir"
 url = "https://investor.lamresearch.com/rss/news-releases.xml"
 tier = 1
 topics = ["semis"]
+enabled = false
 # latency: ~1-3 min.
+# Disabled until the deployment host verifies the Q4 endpoint.
 
 [[feeds]]
 id = "asml-news"
 url = "https://www.asml.com/en/news/all-news/rss"
 tier = 1
 topics = ["semis"]
+enabled = false
 # latency: ~5 min. EUV monopoly; the key name for Netherlands/China policy news.
-# Non-standard feed path — confirm with `just probe`.
+# Non-standard feed path. Enable only after `just probe-source asml-news`
+# confirms it.
 
 [[feeds]]
 id = "tsmc-news"
 url = "https://pr.tsmc.com/english/rss/news"
 tier = 1
 topics = ["semis"]
+enabled = false
 # latency: ~5-15 min, and TSMC's monthly revenue release is the scheduled event
-# that matters most. Least certain URL in this list — confirm with `just probe`.
+# that matters most. Enable only after `just probe-source tsmc-news` confirms it.
 
 # --- Regulator and exchange -------------------------------------------------
 
@@ -231,13 +252,16 @@ url = "https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=8-K&compa
 tier = 1
 topics = ["filings"]
 poll_interval_secs = 30
+enabled = false
 # latency: ~1-3 min from acceptance during EDGAR dissemination hours.
 #
 # This is a firehose across ALL filers, not just our names — that is deliberate.
 # It is the only source in this list where we see a material 8-K before any
 # newsroom or wire carries it. The ticker map plus the scoring threshold is what
 # makes it usable: unmapped filers score low and are stored without alerting.
-# If the volume proves unhelpful, set enabled = false; nothing else depends on it.
+# Before enabling, add a per-feed header containing a real operator contact:
+# headers = { "User-Agent" = "vestitor/0.1 operator@example.com" }
+# Never commit the real address; inject it into the deployment-only config.
 
 [[feeds]]
 id = "federal-register-bis"
@@ -259,10 +283,53 @@ url = "https://semianalysis.com/feed/"
 tier = 3
 topics = ["semis", "ai"]
 poll_interval_secs = 120
+enabled = false
 # latency: minutes to hours. Analysis, not news — tier 3 so it scores low on its
 # own and mostly serves to corroborate a story already seen from a primary
-# source. Included as the worked example of how tiering suppresses commentary.
+# source. Disabled because the endpoint parsed successfully but its newest item
+# was 316 days old during the 2026-07-30 probe.
 
+# ---------------------------------------------------------------------------
+# Keyword-filtered RSS/Atom (adapter 2)
+#
+# These are intentionally broad sources. Unlike [[feeds]], their entries reach
+# the shared pipeline only when the title or summary matches the named topic's
+# live aliases in topics.toml. That gives Hormuz/shipping shocks wide coverage
+# without turning the event stream into a general-news firehose.
+# ---------------------------------------------------------------------------
+
+[[filtered_feeds]]
+id = "aljazeera-all"
+url = "https://www.aljazeera.com/xml/rss/all.xml"
+filter_topic = "hormuz"
+tier = 2
+poll_interval_secs = 60
+# Broad international news with strong Middle East coverage.
+
+[[filtered_feeds]]
+id = "npr-world"
+url = "https://feeds.npr.org/1004/rss.xml"
+filter_topic = "hormuz"
+tier = 2
+poll_interval_secs = 60
+# Broad world-news corroboration.
+
+[[filtered_feeds]]
+id = "dw-world"
+url = "https://rss.dw.com/rdf/rss-en-world"
+filter_topic = "hormuz"
+tier = 2
+poll_interval_secs = 60
+# Broad international feed with Europe/Middle East coverage.
+
+[[filtered_feeds]]
+id = "usni-news"
+url = "https://news.usni.org/feed"
+filter_topic = "hormuz"
+tier = 3
+poll_interval_secs = 60
+# Maritime and naval trade press. Tier 3 keeps analysis from alerting on source
+# weight alone while still providing early shipping-specific corroboration.
 
 # ---------------------------------------------------------------------------
 # Truth Social (adapter 3)
@@ -271,9 +338,9 @@ poll_interval_secs = 120
 #   GET /api/v1/accounts/lookup?acct=<account>
 #   GET /api/v1/accounts/<id>/statuses
 #
-# This was NOT reachable from the build environment, so whether it still serves
-# anonymously, wants a bearer token, or has been closed is unverified. Run
-# `just probe` — it exercises both calls and tells you which step fails and why.
+# A live probe on 2026-07-30 reached this endpoint, but anonymous account lookup
+# returned HTTP 403. Run `just probe-source truthsocial-realdonaldtrump` from the
+# deployment host after supplying an authorized bearer token.
 #
 # If it needs a token: put the token in an environment variable and name that
 # variable below. The token never goes in this file.
@@ -288,6 +355,7 @@ id = "truthsocial-realdonaldtrump"
 account = "realDonaldTrump"
 base_url = "https://truthsocial.com"
 tier = 1
+enabled = false
 # Deliberately no static topics. This account posts about everything, so tagging
 # every post with a topic would lift the whole stream's score. Keyword matching
 # in topics.toml decides per post instead: an untagged post scores 0.45 and is
@@ -298,5 +366,7 @@ poll_interval_secs = 20
 exclude_replies = true
 include_reblogs = true
 limit = 40
+# Disabled until an operator supplies `bearer_token_env` and
+# `just probe-source truthsocial-realdonaldtrump` succeeds.
 # Set after the first successful probe to skip the lookup call on every restart:
 # account_id = "..."

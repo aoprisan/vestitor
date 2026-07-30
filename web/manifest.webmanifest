@@ -1,7 +1,7 @@
 {
-  "name": "Vestitor alert console (mock)",
+  "name": "Vestitor live alert console",
   "short_name": "Vestitor",
-  "description": "Mock console for the Vestitor news-alerting ingestion service. Synthetic events only — no live feeds and no backend.",
+  "description": "Live console for the Vestitor news-alerting ingestion service.",
   "id": "./",
   "start_url": "./",
   "scope": "./",

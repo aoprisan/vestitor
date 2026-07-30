@@ -1,7 +1,7 @@
-// UI for the mock alert console: renders the synthetic stream, /health snapshot
-// and per-event score breakdown. See mock.js for where the events come from.
+// UI for the live alert console: renders persisted events, the SSE stream,
+// service health and per-event score breakdown.
 
-import { MockService } from './mock.js';
+import { LiveService } from './live-service.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -154,6 +154,11 @@ function renderFeed() {
     el.feed.append(li);
   }
   el.empty.hidden = visible.length > 0;
+  if (!visible.length) {
+    el.empty.textContent = state.service.events.length
+      ? 'Nothing matches that filter.'
+      : 'Waiting for the first real event from the configured sources.';
+  }
 }
 
 function onEvent(kind, event) {
@@ -411,15 +416,25 @@ function setView(view) {
 
 function setConn() {
   const offline = !navigator.onLine;
-  const paused = state.service?.paused;
-  const cls = offline ? 'pill-offline' : paused ? 'pill-paused' : 'pill-live';
-  el.conn.className = `pill ${cls}`;
-  el.connLabel.textContent = offline ? 'offline' : paused ? 'paused' : 'live';
-  el.conn.title = offline
-    ? 'No network. The mock stream is generated locally, so it keeps running.'
+  const connection = state.service?.connection ?? 'connecting';
+  const paused = connection === 'paused';
+  const live = connection === 'live';
+  const cls = offline
+    ? 'pill-offline'
     : paused
-      ? 'Mock stream paused'
-      : 'Mock stream running';
+      ? 'pill-paused'
+      : live
+        ? 'pill-live'
+        : 'pill-offline';
+  el.conn.className = `pill ${cls}`;
+  el.connLabel.textContent = offline ? 'offline' : connection;
+  el.conn.title = offline
+    ? 'The browser is offline.'
+    : paused
+      ? 'Live stream paused'
+      : live
+        ? 'Connected to the live Vestitor stream'
+        : 'Waiting for the live Vestitor stream';
 }
 
 function toast(message, actionLabel, action) {
@@ -540,21 +555,27 @@ async function boot() {
   registerServiceWorker();
 
   try {
-    state.service = await MockService.load();
+    state.service = await LiveService.load();
   } catch (err) {
     el.empty.hidden = false;
-    el.empty.textContent = `Could not load the mock corpus: ${err.message}`;
+    el.empty.textContent = `Could not connect to the Vestitor service: ${err.message}`;
+    el.conn.className = 'pill pill-offline';
+    el.connLabel.textContent = 'disconnected';
     return;
   }
 
-  await state.service.seed();
   state.service.subscribe(onEvent);
+  state.service.subscribeConnection(setConn);
+  state.service.subscribeHealth(() => {
+    renderStats();
+    if (state.view === 'health') renderHealth();
+  });
   state.service.events.forEach((e) => e.tickers.forEach((t) => state.tickers.add(t)));
   renderChips();
   renderFeed();
   renderStats();
-  setConn();
   state.service.start();
+  setConn();
 
   // Relative timestamps age in place rather than on the next event.
   setInterval(() => {

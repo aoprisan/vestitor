@@ -20,7 +20,7 @@ const fail = (msg) => {
 
 // --- JSON parses ---------------------------------------------------------
 
-for (const file of ['manifest.webmanifest', 'mock/corpus.json']) {
+for (const file of ['manifest.webmanifest']) {
   const path = join(WEB, file);
   try {
     JSON.parse(readFileSync(path, 'utf8'));
@@ -89,18 +89,148 @@ for (const name of readdirSync(WEB).filter((f) => /\.(html|css|js|webmanifest)$/
 if (absolute.length) fail(`root-absolute asset paths break under /<repo>/: ${absolute.join(', ')}`);
 else ok('all asset paths are relative');
 
-// --- mock data is unmistakably fake -------------------------------------
+// --- the console is wired to the real service ----------------------------
 
+const app = readFileSync(join(WEB, 'app.js'), 'utf8');
+const liveService = readFileSync(join(WEB, 'live-service.js'), 'utf8');
+if (app.includes('MockService') || app.includes('./mock.js')) {
+  fail('web/app.js still imports the synthetic mock service');
+} else {
+  ok('web/app.js uses the live service client');
+}
+
+for (const endpoint of ['./config', './recent', './health', './stream']) {
+  if (!liveService.includes(endpoint)) fail(`web/live-service.js does not use ${endpoint}`);
+  else ok(`web/live-service.js uses ${endpoint}`);
+}
+
+// Exercise hydration plus one SSE insert without adding a browser dependency.
+const originalFetch = globalThis.fetch;
+const OriginalEventSource = globalThis.EventSource;
+const originalSetInterval = globalThis.setInterval;
 try {
-  const corpus = JSON.parse(readFileSync(join(WEB, 'mock/corpus.json'), 'utf8'));
-  const sources = new Set(corpus.sources.map((s) => s.id));
-  const orphans = corpus.stories
-    .flatMap((s) => [s.source, ...(s.corroborated_by ?? [])])
-    .filter((id) => !sources.has(id));
-  if (orphans.length) fail(`corpus references unknown sources: ${[...new Set(orphans)].join(', ')}`);
-  else ok(`corpus: ${corpus.stories.length} stories across ${sources.size} sources`);
-} catch {
-  /* already reported */
+  let recentRequests = 0;
+  let resolveRecentRefresh;
+  const recentRefresh = new Promise((resolve) => {
+    resolveRecentRefresh = resolve;
+  });
+  const responses = {
+    './config': {
+      threshold: 0.62,
+      weights: {},
+      recent_capacity: 1000,
+      sources: [{ id: 'real-source', kind: 'rss', tier: 1, poll_interval_secs: 30 }],
+    },
+    './recent?n=200': {
+      count: 1,
+      events: [{
+        id: 'shared',
+        title: 'Initial snapshot',
+        ts_ingested: '2026-07-30T07:59:00Z',
+      }],
+    },
+    './health': {
+      status: 'ok',
+      adapters_configured: 1,
+      adapters_unhealthy: [],
+      latency: {},
+      events: {},
+      adapters: [],
+    },
+  };
+  globalThis.fetch = async (path) => {
+    if (path === './recent?n=200' && ++recentRequests > 1) {
+      return recentRefresh;
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => structuredClone(responses[path]),
+    };
+  };
+  globalThis.setInterval = () => 1;
+  class TestEventSource {
+    static latest;
+    listeners = new Map();
+    closed = false;
+    constructor(url) {
+      this.url = url;
+      TestEventSource.latest = this;
+    }
+    addEventListener(name, listener) {
+      this.listeners.set(name, listener);
+    }
+    emit(name, data = '') {
+      this.listeners.get(name)?.({ data });
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+  globalThis.EventSource = TestEventSource;
+
+  const encoded = Buffer.from(liveService).toString('base64');
+  const { LiveService } = await import(`data:text/javascript;base64,${encoded}`);
+  const service = await LiveService.load();
+  let delivered = null;
+  service.subscribe((kind, event) => {
+    delivered = { kind, event };
+  });
+  service.start();
+  TestEventSource.latest.emit('open');
+  TestEventSource.latest.emit(
+    'update',
+    JSON.stringify({
+      kind: 'update',
+      id: 'shared',
+      title: 'Newer live update',
+      ts_ingested: '2026-07-30T07:59:00Z',
+    }),
+  );
+  resolveRecentRefresh({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      count: 1,
+      events: [{
+        id: 'shared',
+        title: 'Older in-flight snapshot',
+        ts_ingested: '2026-07-30T07:59:00Z',
+      }],
+    }),
+  });
+  await new Promise(setImmediate);
+  TestEventSource.latest.emit(
+    'event',
+    JSON.stringify({
+      kind: 'event',
+      id: 'live-1',
+      title: 'A real fetched story',
+      ts_ingested: '2026-07-30T08:00:00Z',
+    }),
+  );
+  if (TestEventSource.latest.url !== './stream') fail('LiveService did not open ./stream');
+  else if (service.connection !== 'live') fail('LiveService did not enter the live state');
+  else if (service.events.find((event) => event.id === 'shared')?.title !== 'Newer live update') {
+    fail('LiveService let an older /recent refresh overwrite a newer SSE update');
+  }
+  else if (service.events[0]?.id !== 'live-1' || delivered?.kind !== 'event') {
+    fail('LiveService did not merge and publish an SSE event');
+  } else {
+    ok('LiveService hydrates API state, preserves newer SSE updates and publishes events');
+  }
+  service.pause();
+  if (!TestEventSource.latest.closed || service.connection !== 'paused') {
+    fail('LiveService did not close and pause the SSE connection');
+  } else {
+    ok('LiveService pauses the SSE connection');
+  }
+} catch (err) {
+  fail(`LiveService behavior check failed: ${err.message}`);
+} finally {
+  globalThis.fetch = originalFetch;
+  globalThis.EventSource = OriginalEventSource;
+  globalThis.setInterval = originalSetInterval;
 }
 
 if (failures.length) {

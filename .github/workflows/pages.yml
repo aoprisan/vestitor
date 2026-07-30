@@ -1,7 +1,8 @@
 name: pages
 
-# Deploys web/ (the mock PWA console) to GitHub Pages. There is no build step:
-# the directory is plain HTML/CSS/ES modules and is uploaded as-is.
+# Deploys the static console shell to GitHub Pages. There is no build step.
+# Pages has no Rust backend, so the functional live console is the same shell
+# served by the Vestitor binary; the Pages copy is only an asset preview.
 #
 # configure-pages runs with `enablement: true`, so it sets the Pages source to
 # this workflow itself. If an org policy blocks that, set Settings -> Pages ->
@@ -14,11 +15,13 @@ on:
     paths:
       - 'web/**'
       - 'scripts/gen-icons.py'
+      - 'scripts/verify-web.mjs'
       - '.github/workflows/pages.yml'
   pull_request:
     paths:
       - 'web/**'
       - 'scripts/gen-icons.py'
+      - 'scripts/verify-web.mjs'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
