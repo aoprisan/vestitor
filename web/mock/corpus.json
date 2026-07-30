@@ -1,0 +1,362 @@
+{
+  "_comment": [
+    "SYNTHETIC DATA. Every headline, post and URL below is invented for the UI",
+    "mock. URLs use the reserved .invalid TLD so nothing here can resolve to, or",
+    "be mistaken for, a real story. The service itself never manufactures events;",
+    "this file exists only so the PWA has something to render on GitHub Pages,",
+    "where there is no backend to poll.",
+    "Shapes mirror config/vestitor.toml, config/tickers.toml and config/topics.toml."
+  ],
+
+  "config": {
+    "threshold": 0.62,
+    "recency_halflife_mins": 45.0,
+    "weights": {
+      "source_tier": 0.3,
+      "topic_match": 0.2,
+      "ticker_match": 0.25,
+      "hard_numbers": 0.1,
+      "recency": 0.15
+    },
+    "latency_target_secs": 30.0,
+    "default_poll_interval_secs": 30,
+    "recent_capacity": 1000,
+    "backfill_hours": 12
+  },
+
+  "sources": [
+    { "id": "nvidia-newsroom", "kind": "rss", "tier": 1, "topics": ["bigtech", "semis", "ai"] },
+    { "id": "apple-newsroom", "kind": "rss", "tier": 1, "topics": ["bigtech"] },
+    { "id": "microsoft-source", "kind": "rss", "tier": 1, "topics": ["bigtech", "ai"] },
+    { "id": "google-blog", "kind": "rss", "tier": 1, "topics": ["bigtech", "ai"] },
+    { "id": "google-deepmind", "kind": "rss", "tier": 1, "topics": ["ai"] },
+    { "id": "meta-newsroom", "kind": "rss", "tier": 1, "topics": ["bigtech", "ai"] },
+    { "id": "amazon-press", "kind": "rss", "tier": 1, "topics": ["bigtech"] },
+    { "id": "openai-news", "kind": "rss", "tier": 1, "topics": ["ai"] },
+    {
+      "id": "anthropic-news",
+      "kind": "rss",
+      "tier": 1,
+      "topics": ["ai"],
+      "fault": { "error": "HTTP 403 Forbidden", "permanent": true }
+    },
+    { "id": "amd-ir", "kind": "rss", "tier": 1, "topics": ["semis", "ai"] },
+    { "id": "intel-newsroom", "kind": "rss", "tier": 1, "topics": ["semis"] },
+    { "id": "broadcom-ir", "kind": "rss", "tier": 1, "topics": ["semis", "ai"] },
+    { "id": "micron-ir", "kind": "rss", "tier": 1, "topics": ["semis"] },
+    { "id": "qualcomm-ir", "kind": "rss", "tier": 1, "topics": ["semis"] },
+    { "id": "ti-ir", "kind": "rss", "tier": 1, "topics": ["semis"] },
+    { "id": "arm-ir", "kind": "rss", "tier": 1, "topics": ["semis", "ai"] },
+    { "id": "applied-materials-ir", "kind": "rss", "tier": 1, "topics": ["semis"] },
+    { "id": "lam-research-ir", "kind": "rss", "tier": 1, "topics": ["semis"] },
+    { "id": "asml-news", "kind": "rss", "tier": 1, "topics": ["semis"] },
+    {
+      "id": "tsmc-news",
+      "kind": "rss",
+      "tier": 1,
+      "topics": ["semis"],
+      "fault": { "error": "HTTP 404 Not Found", "permanent": false }
+    },
+    { "id": "sec-8k-current", "kind": "rss", "tier": 1, "topics": ["filings"] },
+    {
+      "id": "federal-register-bis",
+      "kind": "rss",
+      "tier": 1,
+      "topics": ["semis", "policy"],
+      "poll_interval_secs": 300
+    },
+    { "id": "semianalysis", "kind": "rss", "tier": 3, "topics": ["semis", "ai"], "poll_interval_secs": 120 },
+    { "id": "truthsocial-demoaccount", "kind": "truth", "tier": 1, "topics": [], "poll_interval_secs": 20 }
+  ],
+
+  "tickers": {
+    "NVDA": ["nvidia", "geforce", "jensen huang", "blackwell", "hopper gpu", "cuda"],
+    "AMD": ["advanced micro devices", "instinct mi300", "instinct mi325", "lisa su", "epyc"],
+    "INTC": ["intel corp", "intel corporation", "intel foundry", "gaudi"],
+    "TSM": ["tsmc", "taiwan semiconductor", "taiwan semi"],
+    "AVGO": ["broadcom", "vmware"],
+    "MU": ["micron", "micron technology"],
+    "QCOM": ["qualcomm", "snapdragon"],
+    "TXN": ["texas instruments"],
+    "ARM": ["arm holdings", "arm ltd"],
+    "AMAT": ["applied materials"],
+    "LRCX": ["lam research"],
+    "ASML": ["asml", "euv lithography", "high-na euv"],
+    "SMCI": ["super micro", "supermicro"],
+    "AAPL": ["apple inc", "iphone", "macbook", "apple silicon", "vision pro"],
+    "MSFT": ["microsoft", "azure", "copilot"],
+    "GOOGL": ["alphabet inc", "google", "deepmind", "gemini model"],
+    "AMZN": ["amazon.com", "aws", "amazon web services", "trainium"],
+    "META": ["meta platforms", "facebook", "instagram", "llama model"],
+    "SPX": ["s&p 500", "broad market selloff"],
+    "VIX": ["volatility index", "vix spike"],
+    "XOM": ["exxon", "exxonmobil"],
+    "USO": ["wti crude", "west texas intermediate"],
+    "BNO": ["brent crude"]
+  },
+
+  "topics": {
+    "bigtech": ["big tech", "antitrust", "capex guidance", "share buyback", "cloud spending", "app store"],
+    "ai": [
+      "artificial intelligence", "large language model", "llm", "generative ai", "inference cost",
+      "gpu cluster", "data center buildout", "ai accelerator", "model release", "compute cluster"
+    ],
+    "semis": [
+      "semiconductor", "chipmaker", "foundry", "wafer", "fab capacity", "lithography", "euv",
+      "hbm", "high bandwidth memory", "dram", "advanced packaging", "cowos", "2nm", "3nm", "yield rate"
+    ],
+    "policy": [
+      "export control", "entity list", "tariff", "sanction", "chips act", "commerce department",
+      "bureau of industry and security", "license requirement"
+    ],
+    "filings": [
+      "form 8-k", "results of operations", "regulation fd", "item 2.02", "item 5.02",
+      "guidance update", "material definitive agreement"
+    ],
+    "hormuz": [
+      "strait of hormuz", "hormuz", "gulf of oman", "tanker seized", "tanker attack",
+      "war risk premium", "shipping lane closed", "oil supply disruption", "houthi", "red sea attack"
+    ]
+  },
+
+  "stories": [
+    {
+      "source": "nvidia-newsroom",
+      "slug": "data-center-revenue-record",
+      "title": "NVIDIA reports record data center revenue of $30.8 billion, raises next-quarter outlook",
+      "text": "NVIDIA said data center revenue rose 12 percent sequentially on Blackwell shipments, and guided next-quarter revenue to $37 billion plus or minus 2 percent. Management cited compute cluster demand from hyperscalers.",
+      "corroborated_by": ["semianalysis", "sec-8k-current"]
+    },
+    {
+      "source": "micron-ir",
+      "slug": "hbm-sold-out",
+      "title": "Micron says HBM capacity is sold out through 2026, lifts capex guidance to $14 billion",
+      "text": "Micron Technology said its high bandwidth memory output is committed through calendar 2026 and raised fiscal capex guidance to roughly $14 billion, weighted toward advanced packaging.",
+      "corroborated_by": ["semianalysis"]
+    },
+    {
+      "source": "federal-register-bis",
+      "slug": "bis-license-requirement-expansion",
+      "title": "Bureau of Industry and Security expands license requirement for advanced AI accelerator exports",
+      "text": "The Commerce Department rule adds a license requirement covering additional AI accelerator performance thresholds and names 14 entities on the entity list. Public inspection copy posted ahead of publication.",
+      "corroborated_by": ["semianalysis"]
+    },
+    {
+      "source": "asml-news",
+      "slug": "high-na-euv-shipments",
+      "title": "ASML ships fourth High-NA EUV system, says 2026 lithography bookings up 28 percent",
+      "text": "ASML confirmed a fourth High-NA EUV lithography system shipment and said bookings for 2026 delivery are up 28 percent year over year, with logic foundry customers taking the majority of slots.",
+      "corroborated_by": ["semianalysis", "applied-materials-ir"]
+    },
+    {
+      "source": "amd-ir",
+      "slug": "instinct-mi400-launch",
+      "title": "AMD launches Instinct MI400 accelerator line, targets $9 billion data center GPU revenue",
+      "text": "Advanced Micro Devices announced the Instinct MI400 series and said it expects data center GPU revenue above $9 billion for the year. Lisa Su cited inference cost per token as the deciding metric for customers.",
+      "corroborated_by": ["semianalysis"]
+    },
+    {
+      "source": "sec-8k-current",
+      "slug": "8k-item-202-results",
+      "title": "Form 8-K — Item 2.02 Results of Operations and Financial Condition (Semiconductor filer)",
+      "text": "The registrant furnished a press release announcing results of operations for the quarter ended, including revenue of $4.1 billion and updated full-year guidance. Regulation FD disclosure attached as Exhibit 99.1.",
+      "corroborated_by": []
+    },
+    {
+      "source": "sec-8k-current",
+      "slug": "8k-item-502-departure",
+      "title": "Form 8-K — Item 5.02 Departure of Directors or Certain Officers",
+      "text": "The registrant reported the resignation of its chief financial officer effective at the end of the quarter, and named an interim successor. No disagreement with the registrant was reported.",
+      "corroborated_by": []
+    },
+    {
+      "source": "openai-news",
+      "slug": "model-release-throughput",
+      "title": "OpenAI announces model release with 40 percent lower inference cost per million tokens",
+      "text": "The company said the new model serves at roughly 40 percent lower inference cost than the version it replaces, and is available to API customers immediately. Training ran on a compute cluster expanded earlier this year.",
+      "corroborated_by": ["microsoft-source", "semianalysis"]
+    },
+    {
+      "source": "microsoft-source",
+      "slug": "azure-capacity-buildout",
+      "title": "Microsoft commits an additional $12 billion to Azure data center buildout across three regions",
+      "text": "Microsoft said the capital will fund a data center buildout in three regions to serve Azure AI capacity, adding to previously disclosed capex guidance. Copilot demand was cited as the driver.",
+      "corroborated_by": ["semianalysis"]
+    },
+    {
+      "source": "google-deepmind",
+      "slug": "gemini-model-research",
+      "title": "Google DeepMind publishes results for its next Gemini model family",
+      "text": "DeepMind described architecture and evaluation results for the next generative AI model family, with a focus on long-context retrieval. No pricing or availability was announced.",
+      "corroborated_by": ["google-blog"]
+    },
+    {
+      "source": "broadcom-ir",
+      "slug": "custom-accelerator-orders",
+      "title": "Broadcom books $10 billion in custom AI accelerator orders from a new hyperscale customer",
+      "text": "Broadcom disclosed $10 billion of orders for custom AI accelerator silicon and networking from a fourth hyperscale customer, shipping across the next four quarters.",
+      "corroborated_by": ["semianalysis", "sec-8k-current"]
+    },
+    {
+      "source": "applied-materials-ir",
+      "slug": "wfe-outlook-trim",
+      "title": "Applied Materials trims wafer fab equipment outlook by 6 percent, citing export control timing",
+      "text": "Applied Materials said license requirement timing pushed roughly $600 million of shipments into the following quarter, trimming its wafer fab equipment outlook by about 6 percent.",
+      "corroborated_by": ["lam-research-ir", "semianalysis"]
+    },
+    {
+      "source": "lam-research-ir",
+      "slug": "dram-upgrade-cycle",
+      "title": "Lam Research says DRAM upgrade spending returns, guides revenue to $4.6 billion",
+      "text": "Lam Research guided quarterly revenue to $4.6 billion, plus or minus $300 million, on a resumption of DRAM upgrade spending and higher advanced packaging intensity.",
+      "corroborated_by": []
+    },
+    {
+      "source": "intel-newsroom",
+      "slug": "foundry-external-customer",
+      "title": "Intel Foundry names a second external 2nm customer, targets 2027 volume",
+      "text": "Intel Corporation said a second external customer has committed to its 2nm node with volume production targeted for 2027. Yield rate progress was described as on plan.",
+      "corroborated_by": ["semianalysis"]
+    },
+    {
+      "source": "qualcomm-ir",
+      "slug": "snapdragon-design-win",
+      "title": "Qualcomm reports Snapdragon design wins across three PC OEMs, raises quarterly guidance",
+      "text": "Qualcomm said Snapdragon platform design wins at three PC makers support a guidance update, with quarterly revenue now expected between $11.2 and $12.0 billion.",
+      "corroborated_by": []
+    },
+    {
+      "source": "arm-ir",
+      "slug": "royalty-rate-mix",
+      "title": "Arm Holdings says royalty revenue rose 23 percent on data center compute mix",
+      "text": "Arm Holdings reported royalty revenue up 23 percent year over year, attributing the increase to a shift toward data center compute licences and higher per-chip rates.",
+      "corroborated_by": []
+    },
+    {
+      "source": "ti-ir",
+      "slug": "analog-inventory-correction",
+      "title": "Texas Instruments says the analog inventory correction has ended, orders up 9 percent",
+      "text": "Texas Instruments told investors that distributor inventory has normalized and orders rose 9 percent sequentially, the first increase in six quarters.",
+      "corroborated_by": ["semianalysis"]
+    },
+    {
+      "source": "amazon-press",
+      "slug": "trainium-capacity",
+      "title": "AWS doubles Trainium capacity and cuts training prices 30 percent for reserved customers",
+      "text": "Amazon Web Services said it has doubled Trainium capacity in two regions and lowered reserved training prices by 30 percent, part of wider cloud spending disclosed earlier.",
+      "corroborated_by": ["semianalysis"]
+    },
+    {
+      "source": "meta-newsroom",
+      "slug": "llama-model-weights",
+      "title": "Meta releases new Llama model weights and details a 100,000-GPU cluster",
+      "text": "Meta Platforms published weights for its latest Llama model family and described a training run on a GPU cluster of roughly 100,000 accelerators.",
+      "corroborated_by": ["semianalysis"]
+    },
+    {
+      "source": "apple-newsroom",
+      "slug": "apple-silicon-refresh",
+      "title": "Apple announces MacBook Pro refresh on next-generation Apple silicon",
+      "text": "Apple Inc introduced a MacBook Pro line built on its next-generation Apple silicon, with availability next week. No financial guidance accompanied the announcement.",
+      "corroborated_by": []
+    },
+    {
+      "source": "google-blog",
+      "slug": "cloud-region-expansion",
+      "title": "Google adds two cloud regions and raises full-year capex guidance",
+      "text": "Alphabet Inc said Google Cloud will open two additional regions this year and raised full-year capex guidance, citing sustained cloud spending from AI customers.",
+      "corroborated_by": []
+    },
+    {
+      "source": "semianalysis",
+      "slug": "cowos-allocation-teardown",
+      "title": "Reading the CoWoS allocation tea leaves for next year",
+      "text": "An analysis of advanced packaging allocation and what it implies for accelerator supply. Commentary, not news: no primary source has confirmed the numbers below.",
+      "corroborated_by": []
+    },
+    {
+      "source": "semianalysis",
+      "slug": "inference-margin-note",
+      "title": "Where inference margin actually goes",
+      "text": "A walk through serving cost structure for large language model inference, from memory bandwidth to utilisation. Opinion piece.",
+      "corroborated_by": []
+    },
+    {
+      "source": "truthsocial-demoaccount",
+      "slug": "post-tariff-comment",
+      "title": "New tariff schedule on imported semiconductor equipment will be announced this week. Big changes coming for the fabs.",
+      "text": "New tariff schedule on imported semiconductor equipment will be announced this week. Big changes coming for the fabs. More details soon.",
+      "corroborated_by": []
+    },
+    {
+      "source": "truthsocial-demoaccount",
+      "slug": "post-untagged",
+      "title": "Great meeting this morning. More to come later today!",
+      "text": "Great meeting this morning. More to come later today!",
+      "corroborated_by": []
+    },
+    {
+      "source": "truthsocial-demoaccount",
+      "slug": "post-hormuz",
+      "title": "Reports of a tanker seized near the Strait of Hormuz. Our people are watching it closely.",
+      "text": "Reports of a tanker seized near the Strait of Hormuz. Our people are watching it closely. Oil supply disruption would be unacceptable.",
+      "corroborated_by": []
+    },
+    {
+      "source": "nvidia-newsroom",
+      "slug": "cuda-toolkit-release",
+      "title": "NVIDIA ships CUDA toolkit update with new inference kernels",
+      "text": "NVIDIA released a CUDA toolkit update adding inference kernels for mixture-of-experts serving. Developer release, no financial detail.",
+      "corroborated_by": []
+    },
+    {
+      "source": "sec-8k-current",
+      "slug": "8k-material-agreement",
+      "title": "Form 8-K — Item 1.01 Entry into a Material Definitive Agreement",
+      "text": "The registrant entered into a material definitive agreement for the supply of high bandwidth memory over three years, with minimum purchase commitments of $2.3 billion.",
+      "corroborated_by": ["micron-ir"]
+    },
+    {
+      "source": "intel-newsroom",
+      "slug": "sponsorship-announcement",
+      "title": "Intel Corporation names a new head of technical communications",
+      "text": "A personnel announcement from the company newsroom. No products, guidance or financial detail — included to show a primary source that does not clear the alert threshold on its own.",
+      "corroborated_by": []
+    },
+    {
+      "source": "google-blog",
+      "slug": "accessibility-features",
+      "title": "New accessibility features roll out across our products",
+      "text": "A product announcement covering screen reader and captioning improvements. On topic for the feed's declared topics, but no ticker keyword and no numbers.",
+      "corroborated_by": []
+    },
+    {
+      "source": "amazon-press",
+      "slug": "community-grant",
+      "title": "Community grant programme opens applications in six new cities",
+      "text": "A corporate social responsibility announcement. Stored, scored low, never alerted.",
+      "corroborated_by": []
+    },
+    {
+      "source": "semianalysis",
+      "slug": "packaging-supply-chain-note",
+      "title": "Notes from a packaging supply chain tour",
+      "text": "Field notes and impressions. Tier 3 commentary: on its own it stays well below the threshold, and its job is to corroborate a story a primary source already broke.",
+      "corroborated_by": []
+    },
+    {
+      "source": "truthsocial-demoaccount",
+      "slug": "post-schedule",
+      "title": "Big rally tonight. See everyone there!",
+      "text": "Big rally tonight. See everyone there!",
+      "corroborated_by": []
+    },
+    {
+      "source": "microsoft-source",
+      "slug": "app-store-policy",
+      "title": "Microsoft outlines app store policy changes ahead of Digital Markets Act deadline",
+      "text": "Microsoft described app store policy changes for EU users ahead of a Digital Markets Act compliance deadline. No revenue impact was quantified.",
+      "corroborated_by": []
+    }
+  ]
+}

@@ -41,3 +41,16 @@ health port="8787":
 
 recent n="20" port="8787":
     curl -s "localhost:{{port}}/recent?n={{n}}" | python3 -m json.tool
+
+# --- mock PWA console (web/, deployed to GitHub Pages) ----------------------
+
+# Serve the mock console locally. Needs a server, not file://, for the service
+# worker and ES modules.
+web port="8080":
+    @echo "http://localhost:{{port}}/"
+    python3 -m http.server {{port}} --directory web
+
+# The checks the pages workflow runs before deploying.
+web-check:
+    node scripts/verify-web.mjs
+    python3 scripts/gen-icons.py --check

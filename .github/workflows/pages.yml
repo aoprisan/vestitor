@@ -1,0 +1,78 @@
+name: pages
+
+# Deploys web/ (the mock PWA console) to GitHub Pages. There is no build step:
+# the directory is plain HTML/CSS/ES modules and is uploaded as-is.
+#
+# configure-pages runs with `enablement: true`, so it sets the Pages source to
+# this workflow itself. If an org policy blocks that, set Settings -> Pages ->
+# Build and deployment -> Source = "GitHub Actions" by hand instead.
+
+on:
+  push:
+    # Feature branches get the verify job only; see the deploy job's `if`.
+    branches: [main, 'claude/**']
+    paths:
+      - 'web/**'
+      - 'scripts/gen-icons.py'
+      - '.github/workflows/pages.yml'
+  pull_request:
+    paths:
+      - 'web/**'
+      - 'scripts/gen-icons.py'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never let two deploys race; queue rather than cancel so the last push wins.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: verify web assets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify web assets
+        run: node scripts/verify-web.mjs
+
+      - name: Check the icons are in sync with the generator
+        run: python3 scripts/gen-icons.py --check
+
+  deploy:
+    name: deploy to github pages
+    needs: verify
+    # Only main deploys. The github-pages environment normally restricts
+    # deployments to the default branch, so an attempt from anywhere else would
+    # fail on environment protection rather than produce a usable site.
+    # workflow_dispatch is allowed so a deploy can be re-run by hand.
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/configure-pages@v5
+        with:
+          # Point the Pages site at this workflow rather than requiring the
+          # Settings -> Pages -> Source switch to be flipped by hand. Needs the
+          # pages: write permission above; if an org policy blocks it, set the
+          # source to "GitHub Actions" manually and this becomes a no-op.
+          enablement: true
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+
+      - id: deploy
+        uses: actions/deploy-pages@v4
