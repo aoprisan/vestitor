@@ -351,6 +351,7 @@ mod tests {
                 window_hours: 24,
                 title_similarity: 0.9,
                 token_jaccard: 0.75,
+                max_time_delta_mins: 360,
             },
             scoring: ScoringConfig {
                 threshold: 0.62,
@@ -362,6 +363,8 @@ mod tests {
                     recency: 0.15,
                 },
                 recency_halflife_mins: 45.0,
+                priority_topics: vec![],
+                max_alert_age_mins: 15,
             },
             backoff: BackoffConfig {
                 base_secs: 5,

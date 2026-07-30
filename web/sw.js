@@ -3,7 +3,7 @@
 // Only the static shell is cached. API and SSE requests always go to the Rust
 // service so persisted history and health never come from a stale cache.
 
-const CACHE = 'vestitor-live-v1';
+const CACHE = 'vestitor-live-v2';
 
 const SHELL = [
   './',
@@ -11,6 +11,7 @@ const SHELL = [
   './app.css',
   './app.js',
   './live-service.js',
+  './notifications.js',
   './manifest.webmanifest',
   './icons/favicon.svg',
   './icons/icon-192.png',
@@ -77,4 +78,10 @@ self.addEventListener('fetch', (event) => {
         .catch(() => Response.error());
     }),
   );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const target = event.notification.data?.url || './';
+  event.waitUntil(clients.openWindow(target));
 });

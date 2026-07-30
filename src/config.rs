@@ -84,6 +84,9 @@ pub struct DedupConfig {
     /// that string distance misses.
     #[serde(default = "d_jaccard")]
     pub token_jaccard: f64,
+    /// Fuzzy title matches farther apart than this are treated as distinct news.
+    #[serde(default = "d_dedup_time_delta")]
+    pub max_time_delta_mins: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +97,12 @@ pub struct ScoringConfig {
     pub weights: ScoringWeights,
     #[serde(default = "d_halflife")]
     pub recency_halflife_mins: f64,
+    /// Topics that alert whenever they are fresh, regardless of numeric score.
+    #[serde(default)]
+    pub priority_topics: Vec<String>,
+    /// An old backfill item is useful history, but must never wake the trader.
+    #[serde(default = "d_max_alert_age")]
+    pub max_alert_age_mins: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,8 +250,14 @@ fn d_title_sim() -> f64 {
 fn d_jaccard() -> f64 {
     0.75
 }
+fn d_dedup_time_delta() -> i64 {
+    360
+}
 fn d_halflife() -> f64 {
     45.0
+}
+fn d_max_alert_age() -> i64 {
+    15
 }
 fn d_backoff_base() -> u64 {
     5
@@ -388,6 +403,20 @@ fn validate(cfg: &Config) -> Result<()> {
         total > 0.0,
         "scoring weights sum to zero — every event would score 0"
     );
+    anyhow::ensure!(
+        cfg.dedup.max_time_delta_mins >= 0,
+        "dedup.max_time_delta_mins must be non-negative"
+    );
+    anyhow::ensure!(
+        cfg.scoring.max_alert_age_mins >= 0,
+        "scoring.max_alert_age_mins must be non-negative"
+    );
+    for topic in &cfg.scoring.priority_topics {
+        anyhow::ensure!(
+            cfg.topics.contains_key(topic),
+            "scoring.priority_topics references unknown topic {topic:?}"
+        );
+    }
     Ok(())
 }
 

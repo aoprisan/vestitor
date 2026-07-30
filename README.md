@@ -21,12 +21,13 @@ just web                  # debug-mode alias; opens on the same port
 
 ## Read this first: what is and is not verified
 
-The default configuration enables 15 sources that a live probe confirmed
+The default configuration enables 19 sources that a live probe confirmed
 reachable and parseable on 2026-07-30: NVIDIA, Apple, Microsoft, Google, Google
-DeepMind, Meta, OpenAI, Intel, Broadcom, Micron, and the BIS Federal Register
-query, plus filtered feeds from Al Jazeera, NPR World, Deutsche Welle, and USNI
-News. Another 13 candidate sources remain in the configuration but are disabled
-until they pass a probe from the deployment host.
+DeepMind, Meta, OpenAI, Intel, AMD, Broadcom, Micron, Texas Instruments, Arm,
+Applied Materials, and the BIS Federal Register query, plus filtered feeds from
+Al Jazeera, NPR World, Deutsche Welle, and USNI News. Nine candidates remain
+disabled because their endpoint is broken/stale, needs operator identity, or
+requires paid Truth Social access.
 
 What that means concretely:
 
@@ -34,14 +35,14 @@ What that means concretely:
   ticker/topic tagging, scoring, JSONL persistence, restart suppression, SSE
   fan-out, and the HTTP surface. The integration suite drives the real adapter
   over local HTTP and asserts on persisted and published output.
-- **Verified from this machine:** `vestitor probe` fetched and parsed all 15
+- **Verified from this machine:** `vestitor probe` fetched and parsed all 19
   enabled sources, with non-empty item sets and source timestamps. The
   keyword-filter adapter is also driven over local HTTP in its integration
   suite. A different VPS can still encounter host-specific DNS, TLS, or IP
   filtering.
-- **Not verified:** the disabled feed candidates and credentialed Truth Social
-  access. A live anonymous Truth Social probe on 2026-07-30 reached the API but
-  account lookup returned HTTP 403.
+- **Unavailable without credentials:** a live anonymous Truth Social probe on
+  2026-07-30 reached the API but account lookup returned HTTP 403. It remains
+  configured and disabled; the rest of the app does not depend on it.
 
 **So the first thing to run on the VPS is `just probe`.** It fetches every
 enabled source once and prints status, item count and the age of the newest entry,
@@ -118,7 +119,7 @@ As specified, plus two additive fields:
 | `title`, `canonical_url`, `raw_text` | `raw_text` is HTML-stripped |
 | `topics`, `tickers` | from `topics.toml` / `tickers.toml` plus the source's declared topics |
 | `score` | 0.0–1.0 |
-| `alerted` | `score >= scoring.threshold` |
+| `alerted` | fresh and (`score >= scoring.threshold` or a configured priority topic matched) |
 | **`sources`** | *added* — every source that reported this story, with its own URL and timestamps. This is where "the same story from three wires" lands. |
 | **`score_parts`** | *added* — per-component score breakdown, so any score is explainable after the fact without re-deriving it. |
 
@@ -136,10 +137,10 @@ Both are additive; nothing specified was removed or renamed.
 
 ### Latency
 
-`/health` reports **observed publication → ingestion latency**, computed only
-from source-supplied `ts_published`. Items without one are excluded rather than
-counted as zero, and negative values (source clock skew) are dropped rather than
-reported as suspiciously good.
+`/health` reports **observed publication → ingestion latency** for fresh items,
+computed only from source-supplied `ts_published`. Stale startup backfill, items
+without a timestamp, and negative values from source clock skew are excluded.
+Missing the 30-second p95 target degrades overall health.
 
 ```json
 "latency": { "p50_secs": 46.1, "p95_secs": 118.4, "samples": 212,
@@ -164,7 +165,8 @@ Three tiers, cheapest first:
 2. **Identical canonical URL, different headline** — a revised title.
 3. **Similar normalized title** — Jaro-Winkler ≥ `title_similarity` *or* token
    Jaccard ≥ `token_jaccard`. Headlines with fewer than 3 significant tokens are
-   never fuzzy-matched, so "Q3 results" from two companies stays two events.
+   never fuzzy-matched. Fuzzy matching only joins different sources inside
+   `max_time_delta_mins`; distinct URLs from the same feed always stay separate.
 
 URLs are canonicalized before hashing: fragment dropped, `utm_*`/`fbclid`/`gclid`
 and friends stripped, remaining params sorted, `www.` removed, trailing slash
@@ -194,15 +196,18 @@ Calibration against the shipped `threshold = 0.62`:
 - tier-3 blog, nothing tagged → **0.25, stored, no alert**
 
 Two tests pin these thresholds so the calibration cannot silently drift.
-Everything is stored regardless of score; the threshold gates `alerted` only.
+Everything is stored regardless of score. Fresh `priority_topics` (Hormuz by
+default) bypass the numeric threshold, while anything older than
+`max_alert_age_mins` remains history and cannot alert.
 
 ### Restart behaviour
 
 On startup the last `backfill_hours` of JSONL rebuild the dedup index and seed
-`/recent`, before any adapter starts. Feed entries older than `backfill_hours`
-are ignored outright, so pointing at a deep archive does not flood the store.
-The result: a restart re-reads each source and emits nothing you have already
-seen. Covered by `a_restart_does_not_spam_previously_seen_events`.
+`/recent`, before any adapter starts. History from disabled sources is omitted,
+and retained events are re-tagged/re-scored with the current configuration.
+Feed entries older than `backfill_hours` are ignored. Backfill remains visible
+but cannot alert after `max_alert_age_mins`; a restart also re-reads each source
+without emitting known events.
 
 ---
 
@@ -227,8 +232,11 @@ Three files in `config/`, all hot-reloaded.
 | `dedup.window_hours` | 24 | |
 | `dedup.title_similarity` | 0.90 | Raise to merge less. |
 | `dedup.token_jaccard` | 0.75 | |
+| `dedup.max_time_delta_mins` | 360 | Maximum publication-time gap for fuzzy cross-source matches. |
 | `scoring.threshold` | 0.62 | Below this: stored, not alerted. |
 | `scoring.recency_halflife_mins` | 45 | |
+| `scoring.priority_topics` | `["hormuz"]` | Fresh matches alert regardless of numeric score. |
+| `scoring.max_alert_age_mins` | 15 | Older items are history, never alerts or latency samples. |
 | `scoring.weights.*` | see above | Need not sum to 1; normalized by their total. |
 | `backoff.base_secs` / `max_secs` | 5 / 600 | |
 
@@ -265,10 +273,10 @@ NVDA = ["nvidia", "jensen huang", "blackwell"]
 TSM  = ["tsmc", "taiwan semiconductor"]
 ```
 
-Matching is case-insensitive and word-boundary aware: `arm` matches "Arm
-Holdings" but not "alarm". Punctuation is ignored, so "Taiwan Semiconductor,
-Ltd." matches. The ticker itself is always an implicit alias. Prefer specific
-aliases — short generic ones will fire on unrelated text.
+Configured aliases are case-insensitive and word-boundary aware: `arm holdings`
+does not match "alarm". Punctuation is ignored, so "Taiwan Semiconductor, Ltd."
+matches. A bare ticker is implicit only in its uppercase form: `ON` matches the
+symbol, while the ordinary word "on" does not.
 
 ### `topics.toml`
 
@@ -282,8 +290,8 @@ sources.
 
 ## The source list, and why
 
-28 configured sources: 11 enabled ordinary RSS feeds, four enabled
-keyword-filtered RSS feeds, and 13 disabled candidates (12 RSS, one Truth Social
+28 configured sources: 15 enabled ordinary RSS feeds, four enabled
+keyword-filtered RSS feeds, and nine disabled candidates (eight RSS, one Truth Social
 account). Latency notes are expected publication → feed-visible delay; `/health`
 reports what is actually observed.
 
@@ -293,10 +301,10 @@ and `openai-news` are enabled. These are the wire itself, not coverage of it;
 ~1–5 min. NVIDIA is the single most market-moving name in this set.
 `amazon-press` and `anthropic-news` remain disabled candidates.
 
-**Semiconductor IR (tier 1)** — `intel-newsroom`, `broadcom-ir`, and
-`micron-ir` are enabled. `amd-ir`, `qualcomm-ir`, `ti-ir`, `arm-ir`,
-`applied-materials-ir`, `lam-research-ir`, `asml-news`, and `tsmc-news` remain
-disabled candidates. Most use the shared Q4 Inc
+**Semiconductor IR (tier 1)** — `intel-newsroom`, `amd-ir`, `broadcom-ir`,
+`micron-ir`, `ti-ir`, `arm-ir`, and `applied-materials-ir` are enabled.
+`qualcomm-ir`, `lam-research-ir`, `asml-news`, and `tsmc-news` remain disabled
+candidates. Most use the shared Q4 Inc
 `/rss/news-releases.xml` shape, but a plausible URL is not enough to enable a
 source without a deployment probe.
 
@@ -411,9 +419,8 @@ Behaviour worth knowing:
 - **Replies** are excluded by default.
 - **No static topics** on this source, deliberately. The account posts about
   everything, so tagging every post with a topic would lift the whole stream's
-  score. Keyword matching decides per post instead: an untagged post scores 0.45
-  and is stored silently, while one naming a mapped company or a policy keyword
-  clears the threshold and alerts.
+  score. Keyword matching decides per post instead. This source remains disabled
+  unless an operator chooses to supply paid credentials.
 
 **The other two options, and why not.** A third-party RSS bridge stalls silently
 and adds unbounded latency, which is fatal against a 30-second target, and it
@@ -439,6 +446,12 @@ metadata from `/config`, refreshes `/health`, and subscribes to `/stream` for
 new and updated stories. The UI does not generate events or duplicate scoring
 rules. If every configured source is down, it honestly shows an empty stream and
 the adapter failures from `/health`.
+
+Click **Enable alerts** once to grant browser notification permission. Every new
+live event marked `alerted` then produces a native notification, including while
+the console tab is in the background. Clicking it opens the source article. The
+console or installed PWA must still be running; this is local notification
+delivery, not a hosted Web Push service.
 
 ### Deployment
 
@@ -479,4 +492,5 @@ The four default filtered sources cover broad international reporting and
 maritime-specific reporting without feeding unrelated stories into dedup,
 scoring, storage, or SSE. They are independent supervisor tasks, appear normally
 in `/health` and `/config`, and can be added, changed, disabled, or retargeted
-through hot-reloaded configuration.
+through hot-reloaded configuration. Every fresh admitted Hormuz event is a
+priority alert even when it has no single-name ticker.

@@ -4,17 +4,19 @@
 //! Adapters never touch this logic; they only produce [`RawItem`]s. That is what
 //! keeps a new adapter cheap and keeps scoring consistent across sources.
 
+use crate::adapters::source_specs;
 use crate::bus::Bus;
+use crate::config::Config;
 use crate::config::ConfigHandle;
 use crate::dedup::{DedupIndex, Match};
-use crate::enrich::{match_haystack, match_keys, merge_topics};
+use crate::enrich::{match_haystack, match_keys, match_tickers, merge_topics};
 use crate::event::{Event, RawItem, SourceRef, event_id};
 use crate::health::HealthRegistry;
 use crate::normalize::{canonicalize_url, normalize_title};
-use crate::score::{ScoreInput, score};
+use crate::score::{ScoreInput, score, should_alert};
 use crate::store::Store;
 use chrono::Utc;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,8 +60,27 @@ impl Pipeline {
     /// adapter starts, otherwise the first poll after a restart re-emits
     /// everything the feed still has in its window.
     pub async fn load_backfill(&self) -> anyhow::Result<usize> {
-        let hours = self.cfg.load().ingest.backfill_hours;
-        let events = self.store.load_since(hours)?;
+        let cfg = self.cfg.load_full();
+        let enabled: HashSet<String> = source_specs(&cfg)
+            .into_iter()
+            .filter(|source| source.enabled())
+            .map(|source| source.id().to_string())
+            .collect();
+        let mut events: Vec<Event> = self
+            .store
+            .load_since(cfg.ingest.backfill_hours)?
+            .into_iter()
+            .filter(|event| {
+                enabled.contains(&event.source)
+                    || event
+                        .sources
+                        .iter()
+                        .any(|source| enabled.contains(&source.source))
+            })
+            .collect();
+        for event in &mut events {
+            refresh_event(event, &cfg);
+        }
         let count = events.len();
 
         let mut index = self.index.lock().await;
@@ -147,7 +168,14 @@ impl Pipeline {
 
         let matched = {
             let index = self.index.lock().await;
-            index.lookup(&id, &norm_title, &canonical_url, &cfg.dedup)
+            index.lookup(
+                &id,
+                &norm_title,
+                &canonical_url,
+                adapter_id,
+                item.ts_published,
+                &cfg.dedup,
+            )
         };
 
         if let Match::Known(existing_id) = matched {
@@ -169,7 +197,7 @@ impl Pipeline {
 
         let now = Utc::now();
         let haystack = match_haystack(&[&item.title, &item.raw_text]);
-        let tickers = match_keys(&haystack, &cfg.tickers);
+        let tickers = match_tickers(&[&item.title, &item.raw_text], &cfg.tickers);
         let topics = merge_topics(match_keys(&haystack, &cfg.topics), feed_topics);
 
         let scored = score(
@@ -184,6 +212,7 @@ impl Pipeline {
             },
             &cfg.scoring,
         );
+        let alerted = should_alert(scored.score, &topics, item.ts_published, now, &cfg.scoring);
 
         let event = Event {
             id: id.clone(),
@@ -196,7 +225,7 @@ impl Pipeline {
             topics,
             tickers,
             score: scored.score,
-            alerted: scored.score >= cfg.scoring.threshold,
+            alerted,
             sources: vec![SourceRef {
                 source: adapter_id.to_string(),
                 url: canonical_url.clone(),
@@ -206,7 +235,9 @@ impl Pipeline {
             score_parts: scored.parts,
         };
 
-        if let Some(latency) = event.latency_secs() {
+        if let Some(latency) = event.latency_secs()
+            && latency <= cfg.scoring.max_alert_age_mins.max(0) as f64 * 60.0
+        {
             self.health.record_latency(adapter_id, latency);
         }
 
@@ -223,8 +254,8 @@ impl Pipeline {
         })
     }
 
-    /// A second sighting of a known story. Adds a source if this one is new,
-    /// otherwise does nothing at all — that silence is the restart-quiet path.
+    /// A second sighting of a known story. Adds a new source, publishes a content
+    /// revision from an existing source, or stays silent for an identical replay.
     async fn record_sighting(
         &self,
         event_id: &str,
@@ -242,11 +273,15 @@ impl Pipeline {
             });
         };
 
-        let already = event
+        let same_source = event
             .sources
             .iter()
-            .any(|s| s.source == adapter_id && s.url == url);
-        if already {
+            .any(|source| source.source == adapter_id);
+        let revised = same_source
+            && (event.title != item.title
+                || event.raw_text != item.raw_text
+                || event.ts_published != item.ts_published);
+        if same_source && !revised {
             return Ok(Outcome {
                 suppressed: 1,
                 ..Default::default()
@@ -254,12 +289,27 @@ impl Pipeline {
         }
 
         let now = Utc::now();
-        event.sources.push(SourceRef {
-            source: adapter_id.to_string(),
-            url: url.to_string(),
-            ts_published: item.ts_published,
-            ts_ingested: now,
-        });
+        if revised {
+            event.title.clone_from(&item.title);
+            event.raw_text.clone_from(&item.raw_text);
+            event.ts_published = item.ts_published;
+            if let Some(source) = event
+                .sources
+                .iter_mut()
+                .find(|source| source.source == adapter_id)
+            {
+                source.url = url.to_string();
+                source.ts_published = item.ts_published;
+                source.ts_ingested = now;
+            }
+        } else {
+            event.sources.push(SourceRef {
+                source: adapter_id.to_string(),
+                url: url.to_string(),
+                ts_published: item.ts_published,
+                ts_ingested: now,
+            });
+        }
 
         // Corroboration can only raise confidence: a higher-tier source
         // reporting the same story lifts the score, never lowers it.
@@ -268,7 +318,7 @@ impl Pipeline {
             .tickers
             .iter()
             .cloned()
-            .chain(match_keys(&haystack, &cfg.tickers))
+            .chain(match_tickers(&[&item.title, &item.raw_text], &cfg.tickers))
             .collect();
         let topics: BTreeSet<String> = event
             .topics
@@ -298,12 +348,24 @@ impl Pipeline {
             event.score = scored.score;
             event.score_parts = scored.parts;
         }
-        // Never retract an alert that already fired.
-        event.alerted = event.alerted || event.score >= cfg.scoring.threshold;
+        let current_alert = should_alert(
+            event.score,
+            &event.topics,
+            item.ts_published,
+            now,
+            &cfg.scoring,
+        );
+        // Corroboration never retracts an alert. A content revision is different:
+        // its own freshness decides whether it should notify again.
+        event.alerted = if revised {
+            current_alert
+        } else {
+            event.alerted || current_alert
+        };
 
         if let Some(published) = item.ts_published {
             let latency = now.signed_duration_since(published).num_milliseconds() as f64 / 1000.0;
-            if latency >= 0.0 {
+            if latency >= 0.0 && latency <= cfg.scoring.max_alert_age_mins.max(0) as f64 * 60.0 {
                 self.health.record_latency(adapter_id, latency);
             }
         }
@@ -334,4 +396,52 @@ impl Pipeline {
             _ => url.to_string(),
         }
     }
+}
+
+fn refresh_event(event: &mut Event, cfg: &Config) {
+    let parts = [event.title.as_str(), event.raw_text.as_str()];
+    let haystack = match_haystack(&parts);
+    event.tickers = match_tickers(&parts, &cfg.tickers);
+
+    let mut topics: BTreeSet<String> = match_keys(&haystack, &cfg.topics).into_iter().collect();
+    for source in &event.sources {
+        if let Some(meta) = cfg.source_meta(&source.source)
+            && meta.enabled
+        {
+            topics.extend(meta.topics);
+        }
+    }
+    if event.sources.is_empty()
+        && let Some(meta) = cfg.source_meta(&event.source)
+        && meta.enabled
+    {
+        topics.extend(meta.topics);
+    }
+    event.topics = topics.into_iter().collect();
+
+    let tier = cfg
+        .source_meta(&event.source)
+        .map(|meta| meta.tier)
+        .unwrap_or(3);
+    let scored = score(
+        &ScoreInput {
+            tier,
+            topics: &event.topics,
+            tickers: &event.tickers,
+            title: &event.title,
+            raw_text: &event.raw_text,
+            ts_published: event.ts_published,
+            now: Utc::now(),
+        },
+        &cfg.scoring,
+    );
+    event.score = scored.score;
+    event.score_parts = scored.parts;
+    event.alerted = should_alert(
+        event.score,
+        &event.topics,
+        event.ts_published,
+        Utc::now(),
+        &cfg.scoring,
+    );
 }

@@ -18,8 +18,9 @@ does not provide data. Run the Vestitor process so `/config`, `/recent`,
 |---|---|
 | `index.html` | app shell: three views (Stream, Health, About) |
 | `app.css` | dark-first theme with a light scheme, no framework |
-| `app.js` | rendering, filters, score-breakdown dialog, PWA plumbing |
+| `app.js` | rendering, filters, native alerts, score-breakdown dialog, PWA plumbing |
 | `live-service.js` | loads history/health/config and maintains the live SSE connection |
+| `notifications.js` | testable browser permission and native notification delivery |
 | `sw.js` | precaches the shell; cache-first, network-first for navigations |
 | `manifest.webmanifest` | install metadata |
 | `icons/` | generated — see `scripts/gen-icons.py`, not hand-edited |
@@ -34,6 +35,7 @@ The browser:
 - reads the score threshold, weights and source metadata from `/config`
 - refreshes `/health` every ten seconds
 - subscribes to `/stream` and merges `event` and `update` messages by event id
+- shows an opt-in native notification for every new live event marked `alerted`
 
 All fetching, normalization, matching, deduplication, scoring and persistence
 remain in Rust. JavaScript only renders the event schema it receives.

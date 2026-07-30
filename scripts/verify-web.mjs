@@ -93,10 +93,66 @@ else ok('all asset paths are relative');
 
 const app = readFileSync(join(WEB, 'app.js'), 'utf8');
 const liveService = readFileSync(join(WEB, 'live-service.js'), 'utf8');
+const notifications = readFileSync(join(WEB, 'notifications.js'), 'utf8');
 if (app.includes('MockService') || app.includes('./mock.js')) {
   fail('web/app.js still imports the synthetic mock service');
 } else {
   ok('web/app.js uses the live service client');
+}
+for (const capability of ['requestAlertPermission', 'showAlertNotification']) {
+  if (!app.includes(capability)) fail(`web/app.js does not use ${capability}`);
+  else ok(`web/app.js uses ${capability}`);
+}
+const serviceWorker = readFileSync(join(WEB, 'sw.js'), 'utf8');
+if (!serviceWorker.includes("addEventListener('notificationclick'")) {
+  fail('web/sw.js does not handle notification clicks');
+} else {
+  ok('web/sw.js opens alert destinations from notification clicks');
+}
+
+try {
+  let shown;
+  class TestNotification {
+    static permission = 'granted';
+    static async requestPermission() {
+      return 'granted';
+    }
+  }
+  const env = {
+    Notification: TestNotification,
+    navigator: {
+      serviceWorker: {
+        ready: Promise.resolve({
+          showNotification: async (title, options) => {
+            shown = { title, options };
+          },
+        }),
+      },
+    },
+  };
+  const encodedNotifications = Buffer.from(notifications).toString('base64');
+  const notificationApi = await import(`data:text/javascript;base64,${encodedNotifications}`);
+  const permission = await notificationApi.requestAlertPermission(env);
+  const delivered = await notificationApi.showAlertNotification({
+    id: 'alert-1',
+    title: 'Hormuz shipping lane closes',
+    source: 'wire',
+    canonical_url: 'https://example.com/story',
+    tickers: [],
+    topics: ['hormuz'],
+  }, env);
+  if (
+    permission !== 'granted'
+    || !delivered
+    || shown?.title !== 'Hormuz shipping lane closes'
+    || shown?.options?.data?.url !== 'https://example.com/story'
+  ) {
+    fail('native notification permission/delivery did not preserve the live alert');
+  } else {
+    ok('native notification permission and service-worker delivery preserve the alert destination');
+  }
+} catch (err) {
+  fail(`native notification behavior check failed: ${err.message}`);
 }
 
 for (const endpoint of ['./config', './recent', './health', './stream']) {

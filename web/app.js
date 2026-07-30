@@ -2,6 +2,11 @@
 // service health and per-event score breakdown.
 
 import { LiveService } from './live-service.js';
+import {
+  notificationsSupported,
+  requestAlertPermission,
+  showAlertNotification,
+} from './notifications.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -15,6 +20,7 @@ const el = {
   conn: $('#conn'),
   connLabel: $('#conn-label'),
   status: $('#status'),
+  notifications: $('#notifications'),
   install: $('#install'),
   statAlerts: $('#stat-alerts'),
   statEvents: $('#stat-events'),
@@ -36,6 +42,7 @@ const state = {
   activeTickers: new Set(),
   query: '',
   alertsOnly: false,
+  notified: new Set(),
   view: 'stream',
 };
 
@@ -163,6 +170,7 @@ function renderFeed() {
 
 function onEvent(kind, event) {
   noteTickers(event);
+  if (event.alerted) notifyAlert(event);
 
   if (kind === 'update') {
     const existing = state.cards.get(event.id);
@@ -194,6 +202,58 @@ function onEvent(kind, event) {
 
   renderStats();
   if (state.view === 'health') renderHealth();
+}
+
+// --- native alerts -------------------------------------------------------
+
+function syncNotificationButton() {
+  if (!notificationsSupported()) {
+    el.notifications.hidden = true;
+    return;
+  }
+  const permission = Notification.permission;
+  el.notifications.hidden = false;
+  el.notifications.disabled = permission === 'denied';
+  el.notifications.textContent =
+    permission === 'granted'
+      ? 'Alerts on'
+      : permission === 'denied'
+        ? 'Alerts blocked'
+        : 'Enable alerts';
+  el.notifications.setAttribute('aria-pressed', String(permission === 'granted'));
+  el.notifications.title =
+    permission === 'denied'
+      ? 'Notifications are blocked in browser settings'
+      : 'Show a native notification for every live Vestitor alert';
+}
+
+async function notifyAlert(event) {
+  const notificationKey = `${event.id}\n${event.title}\n${event.raw_text}`;
+  if (
+    !notificationsSupported()
+    || Notification.permission !== 'granted'
+    || state.notified.has(notificationKey)
+  ) {
+    return;
+  }
+  state.notified.add(notificationKey);
+  try {
+    await showAlertNotification(event);
+  } catch (error) {
+    state.notified.delete(notificationKey);
+    toast(`Could not show alert: ${error.message}`);
+  }
+}
+
+function wireNotifications() {
+  syncNotificationButton();
+  el.notifications.addEventListener('click', async () => {
+    const permission = await requestAlertPermission();
+    syncNotificationButton();
+    if (permission === 'granted') {
+      toast('Native alerts enabled. New live alerts will notify you.');
+    }
+  });
 }
 
 /** Add any tickers this event introduced, redrawing the chip row if it grew. */
@@ -323,7 +383,8 @@ function openDetail(id) {
   if (event.alerted) {
     flags.append(Object.assign(document.createElement('span'), {
       className: 'flag',
-      textContent: 'ALERT',
+      textContent:
+        event.score < state.service.config.threshold ? 'PRIORITY ALERT' : 'ALERT',
     }));
   }
 
@@ -551,6 +612,7 @@ function wireInstallPrompt() {
 
 async function boot() {
   wireControls();
+  wireNotifications();
   wireInstallPrompt();
   registerServiceWorker();
 

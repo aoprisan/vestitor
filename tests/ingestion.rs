@@ -14,7 +14,7 @@ use vestitor::adapters::Adapter;
 use vestitor::adapters::rss::RssAdapter;
 use vestitor::bus::Bus;
 use vestitor::config::{self, Config, ConfigPaths};
-use vestitor::event::Event;
+use vestitor::event::{Event, RawItem};
 use vestitor::health::HealthRegistry;
 use vestitor::pipeline::{Outcome, Pipeline};
 use vestitor::store::Store;
@@ -104,10 +104,13 @@ recent_capacity = 100
 window_hours = 24
 title_similarity = 0.90
 token_jaccard = 0.75
+max_time_delta_mins = 360
 
 [scoring]
 threshold = 0.62
 recency_halflife_mins = 45.0
+priority_topics = ["hormuz"]
+max_alert_age_mins = 15
 
 [scoring.weights]
 source_tier = 0.30
@@ -132,7 +135,7 @@ max_secs = 600
     .unwrap();
     std::fs::write(
         dir.join("config/topics.toml"),
-        "[topics]\nsemis = [\"semiconductor\", \"hbm\"]\n",
+        "[topics]\nsemis = [\"semiconductor\", \"hbm\"]\nhormuz = [\"hormuz\", \"strait of hormuz\"]\n",
     )
     .unwrap();
 
@@ -383,6 +386,129 @@ async fn the_same_story_from_two_sources_is_one_event_with_both_attached() {
 }
 
 #[tokio::test]
+async fn same_source_boilerplate_urls_stay_separate() {
+    let dir = scratch("same-source-dedup");
+    let url = serve_feed(feed_body(&[
+        (
+            "8-K - First Company reports financial results",
+            "/filing/first",
+        ),
+        (
+            "8-K - Second Company reports financial results",
+            "/filing/second",
+        ),
+    ]))
+    .await;
+    let cfg = write_config(&dir, &[("filings", &url, 1)]);
+    let harness = Harness::new(dir.clone(), cfg);
+
+    let outcome = harness.poll_once("filings").await;
+    assert_eq!(outcome.new, 2);
+    assert_eq!(outcome.merged, 0);
+    assert_eq!(harness.bus.recent(10).len(), 2);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_revised_item_at_the_same_url_publishes_an_update() {
+    let dir = scratch("revision");
+    let cfg = write_config(&dir, &[("test-newsroom", "https://example.com/feed", 1)]);
+    let harness = Harness::new(dir.clone(), cfg);
+    let published = chrono::Utc::now();
+
+    let first = RawItem {
+        title: "Nvidia issues an initial statement".into(),
+        url: "https://example.com/live-story".into(),
+        raw_text: "Initial details".into(),
+        ts_published: Some(published),
+    };
+    assert_eq!(
+        harness
+            .pipeline
+            .ingest("test-newsroom", 1, &["semis".into()], vec![first])
+            .await
+            .new,
+        1
+    );
+
+    let revised = RawItem {
+        title: "Nvidia cuts guidance to $30 billion".into(),
+        url: "https://example.com/live-story".into(),
+        raw_text: "Updated market-moving details".into(),
+        ts_published: Some(published + chrono::Duration::seconds(30)),
+    };
+    let outcome = harness
+        .pipeline
+        .ingest("test-newsroom", 1, &["semis".into()], vec![revised])
+        .await;
+    assert_eq!(outcome.merged, 1);
+    assert_eq!(outcome.suppressed, 0);
+    let event = &harness.bus.recent(1)[0];
+    assert_eq!(event.title, "Nvidia cuts guidance to $30 billion");
+    assert_eq!(event.raw_text, "Updated market-moving details");
+    assert_eq!(harness.jsonl_lines().len(), 2, "the update is persisted");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn stale_backfill_is_visible_but_never_alerts_or_pollutes_latency() {
+    let dir = scratch("stale-alert");
+    let cfg = write_config(&dir, &[("test-newsroom", "https://example.com/feed", 1)]);
+    let harness = Harness::new(dir.clone(), cfg);
+    let item = RawItem {
+        title: "Nvidia raises guidance to $99 billion".into(),
+        url: "https://example.com/stale".into(),
+        raw_text: "Hormuz semiconductor update".into(),
+        ts_published: Some(chrono::Utc::now() - chrono::Duration::hours(2)),
+    };
+
+    harness
+        .pipeline
+        .ingest(
+            "test-newsroom",
+            1,
+            &["semis".into(), "hormuz".into()],
+            vec![item],
+        )
+        .await;
+    assert!(!harness.bus.recent(1)[0].alerted);
+    assert_eq!(harness.health.overall_latency().2, 0);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn disabled_sources_are_not_restored_into_recent_history() {
+    let dir = scratch("disabled-history");
+    let mut cfg = write_config(&dir, &[("old-source", "https://example.com/feed", 1)]);
+    let first = Harness::new(dir.clone(), cfg.clone());
+    first
+        .pipeline
+        .ingest(
+            "old-source",
+            1,
+            &["semis".into()],
+            vec![RawItem {
+                title: "Nvidia publishes an update".into(),
+                url: "https://example.com/old".into(),
+                raw_text: String::new(),
+                ts_published: Some(chrono::Utc::now()),
+            }],
+        )
+        .await;
+    drop(first);
+
+    cfg.feeds[0].enabled = false;
+    let restarted = Harness::new(dir.clone(), cfg);
+    assert_eq!(restarted.pipeline.load_backfill().await.unwrap(), 0);
+    assert_eq!(restarted.bus.buffered(), 0);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn http_surface_serves_recent_health_and_a_live_stream() {
     let dir = scratch("http");
     let url = serve_feed(feed_body(&[(
@@ -422,6 +548,15 @@ async fn http_surface_serves_recent_health_and_a_live_stream() {
             .to_str()
             .unwrap(),
         "text/event-stream"
+    );
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(1), sse.chunk())
+        .await
+        .expect("stream did not flush its ready frame")
+        .unwrap()
+        .expect("stream closed before its ready frame");
+    assert!(
+        String::from_utf8_lossy(&ready).contains(": connected"),
+        "stream must flush immediately so EventSource fires open"
     );
     // Wait until the subscriber is actually attached, so the publish cannot race it.
     while harness.bus.subscriber_count() == 0 {
@@ -464,6 +599,24 @@ async fn http_surface_serves_recent_health_and_a_live_stream() {
     assert_eq!(health["adapters"][0]["tier"], 1);
     assert_eq!(health["adapters"][0]["poll_interval_secs"], 30);
 
+    harness.health.record_latency("test-newsroom", 45.0);
+    let degraded: serde_json::Value = http
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(degraded["status"], "degraded");
+    assert!(
+        degraded["degraded_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "publication-to-ingestion p95 exceeds the target")
+    );
+
     let presentation_config: serde_json::Value = http
         .get(format!("{base}/config"))
         .send()
@@ -473,6 +626,8 @@ async fn http_surface_serves_recent_health_and_a_live_stream() {
         .await
         .unwrap();
     assert_eq!(presentation_config["threshold"], 0.62);
+    assert_eq!(presentation_config["priority_topics"][0], "hormuz");
+    assert_eq!(presentation_config["max_alert_age_mins"], 15);
     assert_eq!(presentation_config["weights"]["ticker_match"], 0.25);
     assert_eq!(presentation_config["sources"][0]["id"], "test-newsroom");
     assert_eq!(presentation_config["sources"][0]["kind"], "rss");
@@ -504,6 +659,20 @@ async fn http_surface_serves_recent_health_and_a_live_stream() {
         "text/javascript; charset=utf-8"
     );
     assert!(live_client.text().await.unwrap().contains("EventSource"));
+
+    let notification_client = http
+        .get(format!("{base}/notifications.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notification_client.status(), 200);
+    assert!(
+        notification_client
+            .text()
+            .await
+            .unwrap()
+            .contains("showAlertNotification")
+    );
 
     let missing = http
         .get(format!("{base}/not-a-real-asset"))

@@ -42,6 +42,30 @@ pub struct Scored {
     pub parts: BTreeMap<String, f64>,
 }
 
+/// Alert policy is deliberately separate from score calibration. Priority topics
+/// such as Hormuz must wake the trader even when a broad-news headline has no
+/// mapped single-name ticker, while stale backfill must never wake anyone.
+pub fn should_alert(
+    score: f64,
+    topics: &[String],
+    ts_published: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    cfg: &ScoringConfig,
+) -> bool {
+    let fresh = ts_published.is_none_or(|published| {
+        let age_secs = now.signed_duration_since(published).num_seconds();
+        age_secs <= cfg.max_alert_age_mins.saturating_mul(60)
+    });
+    if !fresh {
+        return false;
+    }
+
+    score >= cfg.threshold
+        || topics
+            .iter()
+            .any(|topic| cfg.priority_topics.contains(topic))
+}
+
 /// Primary sources move markets; aggregators repeat them minutes later.
 fn tier_component(tier: u8) -> f64 {
     match tier {
@@ -186,6 +210,8 @@ mod tests {
                 recency: 0.15,
             },
             recency_halflife_mins: 45.0,
+            priority_topics: vec!["hormuz".into()],
+            max_alert_age_mins: 15,
         }
     }
 
@@ -358,5 +384,31 @@ mod tests {
             &cfg(),
         );
         assert!((0.0..=1.0).contains(&s.score));
+    }
+
+    #[test]
+    fn fresh_priority_topics_alert_below_the_numeric_threshold() {
+        let cfg = cfg();
+        let now = Utc::now();
+        assert!(should_alert(
+            0.35,
+            &["hormuz".into()],
+            Some(now - chrono::Duration::minutes(1)),
+            now,
+            &cfg
+        ));
+    }
+
+    #[test]
+    fn stale_items_never_alert_even_with_a_high_score_or_priority_topic() {
+        let cfg = cfg();
+        let now = Utc::now();
+        assert!(!should_alert(
+            0.99,
+            &["hormuz".into()],
+            Some(now - chrono::Duration::minutes(16)),
+            now,
+            &cfg
+        ));
     }
 }

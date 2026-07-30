@@ -74,6 +74,32 @@ pub fn match_keys(
     hits.into_iter().collect()
 }
 
+/// Ticker aliases are case-insensitive, but a bare symbol must preserve its
+/// uppercase spelling. Otherwise short symbols such as `ON` match ordinary prose
+/// ("guidance on Tuesday") and inflate almost every score.
+pub fn match_tickers(
+    parts: &[&str],
+    map: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    let haystack = match_haystack(parts);
+    let mut hits: BTreeSet<String> = BTreeSet::new();
+
+    for (ticker, aliases) in map {
+        let bare_symbol = parts.iter().any(|part| {
+            part.split(|ch: char| !ch.is_ascii_alphanumeric())
+                .any(|token| token == ticker)
+        });
+        let alias_match = aliases
+            .iter()
+            .any(|alias| !alias.trim().is_empty() && haystack.contains(&normalize_alias(alias)));
+        if bare_symbol || alias_match {
+            hits.insert(ticker.clone());
+        }
+    }
+
+    hits.into_iter().collect()
+}
+
 /// Merge topics matched from text with the topics statically declared on the
 /// feed, so an item from the NVIDIA newsroom is tagged `semis` even when the
 /// headline never says "semiconductor".
@@ -110,8 +136,20 @@ mod tests {
     #[test]
     fn bare_symbol_in_headline_tags_itself() {
         let m = map(&[("SPX", &["s&p 500"])]);
-        let hay = match_haystack(&["SPX gamma squeeze into the close", ""]);
-        assert_eq!(match_keys(&hay, &m), vec!["SPX".to_string()]);
+        assert_eq!(
+            match_tickers(&["SPX gamma squeeze into the close", ""], &m),
+            vec!["SPX".to_string()]
+        );
+    }
+
+    #[test]
+    fn short_ticker_does_not_match_an_ordinary_lowercase_word() {
+        let m = map(&[("ON", &["onsemi", "on semiconductor"])]);
+        assert!(match_tickers(&["Guidance lands on Tuesday", ""], &m).is_empty());
+        assert_eq!(
+            match_tickers(&["ON raises guidance", ""], &m),
+            vec!["ON".to_string()]
+        );
     }
 
     #[test]

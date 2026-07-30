@@ -63,6 +63,8 @@ async fn presentation_config(State(state): State<AppState>) -> axum::Json<serde_
 
     axum::Json(json!({
         "threshold": cfg.scoring.threshold,
+        "priority_topics": cfg.scoring.priority_topics,
+        "max_alert_age_mins": cfg.scoring.max_alert_age_mins,
         "weights": cfg.scoring.weights,
         "recent_capacity": cfg.ingest.recent_capacity,
         "sources": sources,
@@ -143,9 +145,23 @@ async fn health(State(state): State<AppState>) -> axum::Json<serde_json::Value> 
         })
         .filter_map(|adapter| adapter["id"].as_str())
         .collect();
+    let latency_missed = p95.is_some_and(|value| value > LATENCY_TARGET_SECS);
+    let status = if unhealthy.is_empty() && configured > 0 && !latency_missed {
+        "ok"
+    } else {
+        "degraded"
+    };
+    let mut degraded_reasons = Vec::new();
+    if !unhealthy.is_empty() {
+        degraded_reasons.push("one or more sources are failing");
+    }
+    if latency_missed {
+        degraded_reasons.push("publication-to-ingestion p95 exceeds the target");
+    }
 
     axum::Json(json!({
-        "status": if unhealthy.is_empty() && configured > 0 { "ok" } else { "degraded" },
+        "status": status,
+        "degraded_reasons": degraded_reasons,
         "now": Utc::now(),
         "started_at": state.started_at,
         "uptime_secs": Utc::now().signed_duration_since(state.started_at).num_seconds(),
@@ -157,7 +173,7 @@ async fn health(State(state): State<AppState>) -> axum::Json<serde_json::Value> 
             "samples": samples,
             "target_secs": LATENCY_TARGET_SECS,
             "within_target": p95.map(|v| v <= LATENCY_TARGET_SECS),
-            "note": "observed publication -> ingestion, from source-supplied timestamps only"
+            "note": "observed publication -> ingestion for fresh items only; stale startup backfill is excluded"
         },
         "events": {
             "recent_buffered": state.bus.buffered(),
@@ -200,7 +216,7 @@ async fn stream(
 ) -> Sse<impl futures::Stream<Item = Result<SseEvent, Infallible>>> {
     let rx = state.bus.subscribe();
 
-    let stream = BroadcastStream::new(rx).filter_map(|result| async move {
+    let updates = BroadcastStream::new(rx).filter_map(|result| async move {
         match result {
             Ok(msg) => sse_event(&msg).map(Ok),
             // A client too slow to keep up is dropped from the backlog rather
@@ -211,6 +227,13 @@ async fn stream(
             }
         }
     });
+    // Flush an SSE frame as soon as the subscription exists. Without this,
+    // browsers may wait for the 15-second keep-alive before firing `open`,
+    // leaving the console stuck on "connecting" despite a healthy subscriber.
+    let ready = futures::stream::once(async {
+        Ok::<_, Infallible>(SseEvent::default().comment("connected"))
+    });
+    let stream = ready.chain(updates);
 
     Sse::new(stream).keep_alive(
         KeepAlive::new()
@@ -249,6 +272,10 @@ async fn web_asset(uri: Uri) -> Response {
         )),
         "/live-service.js" => Some((
             include_bytes!("../web/live-service.js").as_slice(),
+            "text/javascript; charset=utf-8",
+        )),
+        "/notifications.js" => Some((
+            include_bytes!("../web/notifications.js").as_slice(),
             "text/javascript; charset=utf-8",
         )),
         "/sw.js" => Some((

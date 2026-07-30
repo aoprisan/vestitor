@@ -4,8 +4,9 @@
 # "Arm Holdings" but not "alarm". Punctuation is ignored, so "Taiwan
 # Semiconductor, Ltd." matches the alias "taiwan semiconductor".
 #
-# The ticker itself is always an implicit alias — a headline containing "NVDA"
-# tags NVDA without it being repeated below.
+# The uppercase ticker itself is always an implicit alias — a headline containing
+# "NVDA" tags NVDA without it being repeated below. Case is intentional: it keeps
+# short symbols such as ON from matching the ordinary English word "on".
 #
 # Prefer specific aliases. A short generic alias ("meta", "arm") will fire on
 # unrelated text; the aliases below are chosen to avoid that.

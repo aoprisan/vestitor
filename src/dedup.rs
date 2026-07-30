@@ -12,7 +12,7 @@
 use crate::config::DedupConfig;
 use crate::event::Event;
 use crate::normalize::{jaccard, title_tokens};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use std::collections::{BTreeSet, HashMap};
 
 /// Below this many significant tokens a headline is too generic to fuzzy-match
@@ -63,6 +63,8 @@ impl DedupIndex {
         id: &str,
         norm_title: &str,
         canonical_url: &str,
+        source: &str,
+        ts_published: Option<DateTime<Utc>>,
         cfg: &DedupConfig,
     ) -> Match {
         if self.entries.contains_key(id) {
@@ -83,6 +85,17 @@ impl DedupIndex {
 
         for entry in self.entries.values() {
             if entry.tokens.len() < MIN_TOKENS_FOR_FUZZY {
+                continue;
+            }
+            // A feed may publish many boilerplate headlines (SEC filings are the
+            // classic case). Distinct URLs from the same adapter are not
+            // corroboration and must never fuzzy-merge.
+            if entry.event.source == source
+                || entry.event.sources.iter().any(|seen| seen.source == source)
+            {
+                continue;
+            }
+            if !within_time_window(entry, ts_published, cfg.max_time_delta_mins) {
                 continue;
             }
             let similar = strsim::jaro_winkler(norm_title, &entry.norm_title)
@@ -158,6 +171,35 @@ impl DedupIndex {
     }
 }
 
+fn within_time_window(
+    entry: &Entry,
+    candidate: Option<DateTime<Utc>>,
+    max_delta_mins: i64,
+) -> bool {
+    let Some(candidate) = candidate else {
+        return true;
+    };
+    let mut timestamps: Vec<DateTime<Utc>> = entry
+        .event
+        .sources
+        .iter()
+        .filter_map(|source| source.ts_published)
+        .collect();
+    if timestamps.is_empty()
+        && let Some(published) = entry.event.ts_published
+    {
+        timestamps.push(published);
+    }
+    timestamps.is_empty()
+        || timestamps.into_iter().any(|published| {
+            candidate
+                .signed_duration_since(published)
+                .num_minutes()
+                .abs()
+                <= max_delta_mins
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +211,7 @@ mod tests {
             window_hours: 24,
             title_similarity: 0.90,
             token_jaccard: 0.75,
+            max_time_delta_mins: 360,
         }
     }
 
@@ -204,7 +247,14 @@ mod tests {
         );
         let title = "Nvidia raises fourth-quarter revenue guidance to $37 billion";
         assert_eq!(
-            idx.lookup("other", &normalize_title(title), "https://b.com/2", &cfg()),
+            idx.lookup(
+                "other",
+                &normalize_title(title),
+                "https://b.com/2",
+                "wire-b",
+                None,
+                &cfg()
+            ),
             Match::Known("e1".to_string())
         );
     }
@@ -214,7 +264,14 @@ mod tests {
         let idx = index_with("Nvidia raises revenue guidance", "https://a.com/1");
         let title = "Apple announces new MacBook Pro lineup";
         assert_eq!(
-            idx.lookup("other", &normalize_title(title), "https://b.com/2", &cfg()),
+            idx.lookup(
+                "other",
+                &normalize_title(title),
+                "https://b.com/2",
+                "wire-b",
+                None,
+                &cfg()
+            ),
             Match::New
         );
     }
@@ -227,6 +284,8 @@ mod tests {
                 "other",
                 &normalize_title("Completely rewritten wording"),
                 "https://a.com/1",
+                "s",
+                None,
                 &cfg()
             ),
             Match::Known("e1".to_string())
@@ -241,6 +300,8 @@ mod tests {
                 "other",
                 &normalize_title("Q3 results"),
                 "https://b.com/2",
+                "wire-b",
+                None,
                 &cfg()
             ),
             Match::New,
@@ -283,5 +344,51 @@ mod tests {
             "alias must be cleaned up too"
         );
         assert!(idx.by_raw_url("https://a.com/new").is_some());
+    }
+
+    #[test]
+    fn boilerplate_titles_from_the_same_source_do_not_fuzzy_merge() {
+        let idx = index_with(
+            "8-K - First Company reports financial results",
+            "https://sec.example/first",
+        );
+        assert_eq!(
+            idx.lookup(
+                "other",
+                &normalize_title("8-K - Second Company reports financial results"),
+                "https://sec.example/second",
+                "s",
+                None,
+                &cfg()
+            ),
+            Match::New
+        );
+    }
+
+    #[test]
+    fn similar_cross_source_titles_outside_the_time_window_stay_separate() {
+        let mut idx = DedupIndex::new();
+        let mut existing = event(
+            "e1",
+            "Nvidia raises revenue guidance to 40 billion",
+            "https://a.example/one",
+        );
+        existing.ts_published = Some(Utc::now() - Duration::hours(12));
+        idx.insert(
+            existing,
+            normalize_title("Nvidia raises revenue guidance to 40 billion"),
+            None,
+        );
+        assert_eq!(
+            idx.lookup(
+                "other",
+                &normalize_title("Nvidia raises revenue guidance to 40 billion"),
+                "https://b.example/two",
+                "wire-b",
+                Some(Utc::now()),
+                &cfg()
+            ),
+            Match::New
+        );
     }
 }

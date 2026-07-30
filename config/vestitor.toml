@@ -42,11 +42,17 @@ window_hours = 24
 title_similarity = 0.90
 # Jaccard overlap on title tokens; catches reworded or reordered headlines.
 token_jaccard = 0.75
+# Similar headlines outside this window are separate events even across sources.
+max_time_delta_mins = 360
 
 [scoring]
 # Events below this are stored but not alerted. Nothing is ever dropped.
 threshold = 0.62
 recency_halflife_mins = 45.0
+# A fresh match for one of these topics bypasses the numeric threshold.
+priority_topics = ["hormuz"]
+# Backfill remains visible as history, but cannot generate stale alerts.
+max_alert_age_mins = 15
 
 [scoring.weights]
 source_tier = 0.30
@@ -155,9 +161,8 @@ id = "amd-ir"
 url = "https://ir.amd.com/rss/news-releases.xml"
 tier = 1
 topics = ["semis", "ai"]
-enabled = false
 # latency: ~1-3 min.
-# Disabled until the deployment host verifies the Q4 endpoint.
+# Live probe verified this endpoint from the deployment host on 2026-07-30.
 
 [[feeds]]
 id = "intel-newsroom"
@@ -194,27 +199,24 @@ id = "ti-ir"
 url = "https://investor.ti.com/rss/news-releases.xml"
 tier = 1
 topics = ["semis"]
-enabled = false
 # latency: ~1-3 min. TI's guidance is the standard analog-cycle tell.
-# Disabled until the deployment host verifies the Q4 endpoint.
+# Live probe verified this endpoint from the deployment host on 2026-07-30.
 
 [[feeds]]
 id = "arm-ir"
 url = "https://investors.arm.com/rss/news-releases.xml"
 tier = 1
 topics = ["semis", "ai"]
-enabled = false
 # latency: ~1-3 min.
-# Disabled until the deployment host verifies the Q4 endpoint.
+# Live probe verified this endpoint from the deployment host on 2026-07-30.
 
 [[feeds]]
 id = "applied-materials-ir"
 url = "https://ir.appliedmaterials.com/rss/news-releases.xml"
 tier = 1
 topics = ["semis"]
-enabled = false
 # latency: ~1-3 min. WFE spend, and the first casualty of export-control news.
-# Disabled by default: public verification received HTTP 403.
+# Live probe verified this endpoint from the deployment host on 2026-07-30.
 
 [[feeds]]
 id = "lam-research-ir"
@@ -223,7 +225,7 @@ tier = 1
 topics = ["semis"]
 enabled = false
 # latency: ~1-3 min.
-# Disabled until the deployment host verifies the Q4 endpoint.
+# Disabled after the deployment probe returned HTTP 404.
 
 [[feeds]]
 id = "asml-news"
@@ -358,9 +360,7 @@ tier = 1
 enabled = false
 # Deliberately no static topics. This account posts about everything, so tagging
 # every post with a topic would lift the whole stream's score. Keyword matching
-# in topics.toml decides per post instead: an untagged post scores 0.45 and is
-# stored silently, while one naming a mapped company or a policy keyword clears
-# the threshold and alerts.
+# in topics.toml would decide per post if this paid source were enabled.
 topics = []
 poll_interval_secs = 20
 exclude_replies = true

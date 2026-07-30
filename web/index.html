@@ -37,6 +37,7 @@
           <span class="dot"></span><span id="conn-label">connecting</span>
         </span>
         <span id="status" class="pill" title="Overall service status">—</span>
+        <button id="notifications" class="btn" aria-pressed="false">Enable alerts</button>
         <button id="install" class="btn" hidden>Install</button>
       </div>
     </header>
@@ -152,6 +153,8 @@ open http://localhost:8787/</code></pre>
           <p>
             The app shell is installable and cached for offline loading. Real event data still
             requires the local Vestitor process and its source connectivity.
+            Browser alerts work while the console or installed PWA is running; use
+            <strong>Enable alerts</strong> in the header to grant permission.
             <span id="sw-state" class="note"></span>
           </p>
         </div>
