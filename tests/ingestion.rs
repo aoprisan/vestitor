@@ -445,6 +445,57 @@ async fn catalysts_corroboration_and_session_ride_the_real_pipeline() {
 }
 
 #[tokio::test]
+async fn catalyst_news_surfaces_auditable_second_order_tickers_without_score_inflation() {
+    let dir = scratch("read-through");
+    let url = serve_feed(feed_body(&[(
+        "Nvidia raises full year guidance on accelerating AI demand",
+        "/news/nvda-guidance",
+    )]))
+    .await;
+    let _ = write_config(&dir, &[("test-newsroom", &url, 1)]);
+    std::fs::write(
+        dir.join("config/impacts.toml"),
+        r#"
+max_hops = 2
+min_confidence = 0.5
+hop_decay = 0.7
+max_results = 8
+
+[[relationships]]
+from = "NVDA"
+to = "MU"
+relationship = "HBM demand"
+confidence = 0.9
+catalysts = ["guidance"]
+"#,
+    )
+    .unwrap();
+    let cfg = config::load(&ConfigPaths::from_main(dir.join("config/vestitor.toml"))).unwrap();
+    let harness = Harness::new(dir.clone(), cfg);
+
+    assert_eq!(harness.poll_once("test-newsroom").await.new, 1);
+    let event = &harness.bus.recent(1)[0];
+    assert_eq!(
+        event.tickers,
+        vec!["NVDA"],
+        "only explicit entities are direct tags"
+    );
+    assert_eq!(event.read_through.len(), 1);
+    let impact = &event.read_through[0];
+    assert_eq!(impact.ticker, "MU");
+    assert_eq!(impact.catalyst, "guidance");
+    assert_eq!(impact.path, vec!["NVDA", "MU"]);
+    assert_eq!(impact.relationships, vec!["HBM demand"]);
+    assert_eq!(impact.confidence, 0.81);
+    assert_eq!(
+        event.score_parts["ticker_match"], 0.8,
+        "inferred tickers must not increase the direct-ticker score component"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn same_source_boilerplate_urls_stay_separate() {
     let dir = scratch("same-source-dedup");
     let url = serve_feed(feed_body(&[

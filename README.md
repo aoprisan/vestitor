@@ -100,7 +100,7 @@ needed — a missing token, a withdrawn endpoint, a blocked IP — so retrying e
 once and drop straight to the maximum backoff; everything else (timeouts, 5xx,
 429) keeps retrying on the normal curve.
 
-**Hot reload.** All three config files are re-read on change
+**Hot reload.** All four config files are re-read on change
 (`config_reload_secs`, default 5s). A supervisor reconciles running tasks
 against config every `reconcile_secs`, so adding, removing, retiering or
 disabling any source takes effect without a restart. A config file that fails to
@@ -124,6 +124,7 @@ As specified, plus additive fields:
 | **`sources`** | *added* — every source that reported this story, with its own URL and timestamps. This is where "the same story from three wires" lands. |
 | **`score_parts`** | *added* — per-component score breakdown, so any score is explainable after the fact without re-deriving it. |
 | **`catalysts`** | *added* — detected market-moving event classes (`guidance`, `mna`, `halt`, `exec_change`, ...), strongest first. See "Catalysts". |
+| **`read_through`** | *added* — catalyst-gated, economically linked tickers with confidence and the exact graph path that produced each inference. See "Economic read-throughs". |
 | **`market_session`** | *added* — U.S. equity session the story broke in: `pre_market`, `regular`, `after_hours` or `closed`, against the real NYSE calendar. See "Market sessions". |
 
 All are additive; nothing specified was removed or renamed.
@@ -222,6 +223,23 @@ phrases, word-boundary safe, no model, no network. A phrase found only in body
 text scores 0.6× its severity — wire summaries quote background that is not
 the story. When several wordings of one story merge, the event keeps the union
 of every source's detected classes.
+
+### Economic read-throughs
+
+Headlines name the disclosing company, but economically material news often
+travels through suppliers, customers, and infrastructure dependencies.
+`impact.rs` walks the directed graph in `config/impacts.toml` for catalyst news
+and attaches the strongest path to every indirectly exposed ticker. For
+example, NVDA guidance can surface TSM through a foundry dependency and then
+ASML through lithography demand.
+
+Every read-through records its origin, catalyst, confidence, hop count, ticker
+path, and relationship labels. Confidence combines catalyst severity, the
+operator-authored link strengths, and a decay for each additional hop. Cycles
+are rejected, low-confidence paths are pruned, and only the strongest path per
+ticker survives. Inferred tickers remain separate from direct `tickers` and
+**never increase the alert score**. The console renders them as dashed cyan
+chips and exposes the full reasoning path in event details.
 
 ### Market sessions
 
@@ -336,6 +354,25 @@ declared `topics`, which is why a NVIDIA newsroom item is tagged `semis` even
 when the headline never says "semiconductor". The `hormuz` keyword set for
 adapter 2 is also the admission filter for the four broad news and maritime
 sources.
+
+### `impacts.toml`
+
+The optional directed economic graph is hot-reloaded. Each edge names known
+tickers, a short relationship, its confidence, and the catalyst classes for
+which it is meaningful:
+
+```toml
+[[relationships]]
+from = "NVDA"
+to = "TSM"
+relationship = "foundry dependency"
+confidence = 0.95
+catalysts = ["guidance", "earnings", "incident"]
+```
+
+Keep edges directional and conservative. Config loading rejects unknown
+tickers, unknown catalyst classes, self-links, duplicates, and out-of-range
+confidence values.
 
 ---
 

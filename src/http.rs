@@ -66,6 +66,11 @@ async fn presentation_config(State(state): State<AppState>) -> axum::Json<serde_
         "priority_topics": cfg.scoring.priority_topics,
         "max_alert_age_mins": cfg.scoring.max_alert_age_mins,
         "weights": cfg.scoring.weights,
+        "read_through": {
+            "max_hops": cfg.impacts.max_hops,
+            "min_confidence": cfg.impacts.min_confidence,
+            "relationships": cfg.impacts.relationships.len(),
+        },
         "recent_capacity": cfg.ingest.recent_capacity,
         "sources": sources,
     }))

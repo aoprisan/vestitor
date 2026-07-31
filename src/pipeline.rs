@@ -13,6 +13,7 @@ use crate::dedup::{DedupIndex, Match};
 use crate::enrich::{match_haystack, match_keys, match_tickers, merge_topics};
 use crate::event::{Event, RawItem, SourceRef, event_id};
 use crate::health::HealthRegistry;
+use crate::impact;
 use crate::normalize::{canonicalize_url, normalize_title};
 use crate::score::{ScoreInput, score, should_alert};
 use crate::session::session_at;
@@ -203,6 +204,7 @@ impl Pipeline {
         let topics = merge_topics(match_keys(&haystack, &cfg.topics), feed_topics);
         let hits = catalyst::detect(&item.title, &item.raw_text);
         let catalysts: Vec<String> = hits.iter().map(|hit| hit.class.to_string()).collect();
+        let read_through = impact::infer(&tickers, &hits, &cfg.impacts);
 
         let scored = score(
             &ScoreInput {
@@ -247,6 +249,7 @@ impl Pipeline {
             }],
             score_parts: scored.parts,
             catalysts,
+            read_through,
             market_session: Some(session_at(item.ts_published.unwrap_or(now))),
         };
 
@@ -354,6 +357,7 @@ impl Pipeline {
             (&item.title, &item.raw_text),
         ]);
         event.catalysts = hits.iter().map(|hit| hit.class.to_string()).collect();
+        event.read_through = impact::infer(&event.tickers, &hits, &cfg.impacts);
 
         let first_ingest = first_ingest_time(&event, now);
         event.market_session = Some(session_at(event.ts_published.unwrap_or(first_ingest)));
@@ -508,6 +512,7 @@ fn refresh_event(event: &mut Event, cfg: &Config) {
 
     let hits = merged_catalysts(&[(&event.title, &event.raw_text)]);
     event.catalysts = hits.iter().map(|hit| hit.class.to_string()).collect();
+    event.read_through = impact::infer(&event.tickers, &hits, &cfg.impacts);
     let first_ingest = first_ingest_time(event, event.ts_ingested);
     event.market_session = Some(session_at(event.ts_published.unwrap_or(first_ingest)));
 

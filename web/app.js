@@ -77,11 +77,33 @@ function tag(text, cls = '') {
   return s;
 }
 
+function readThroughs(event) {
+  return event.read_through || [];
+}
+
+function allTickers(event) {
+  return [...event.tickers, ...readThroughs(event).map((impact) => impact.ticker)];
+}
+
+function impactPath(impact) {
+  return impact.path
+    .map((ticker, index) =>
+      index === 0 ? ticker : `—${impact.relationships[index - 1]}→ ${ticker}`,
+    )
+    .join(' ');
+}
+
+function impactTag(impact) {
+  const chip = tag(`↳ ${impact.ticker} ${Math.round(impact.confidence * 100)}%`, 'tag-impact');
+  chip.title = `${impact.catalyst}: ${impactPath(impact)}`;
+  return chip;
+}
+
 // --- feed ---------------------------------------------------------------
 
 function matches(event) {
   if (state.alertsOnly && !event.alerted) return false;
-  if (state.activeTickers.size && !event.tickers.some((t) => state.activeTickers.has(t))) {
+  if (state.activeTickers.size && !allTickers(event).some((t) => state.activeTickers.has(t))) {
     return false;
   }
   const q = state.query.trim().toLowerCase();
@@ -90,7 +112,7 @@ function matches(event) {
     event.title.toLowerCase().includes(q) ||
     event.source.toLowerCase().includes(q) ||
     event.raw_text.toLowerCase().includes(q) ||
-    event.tickers.some((t) => t.toLowerCase().includes(q)) ||
+    allTickers(event).some((t) => t.toLowerCase().includes(q)) ||
     event.topics.some((t) => t.toLowerCase().includes(q))
   );
 }
@@ -144,6 +166,7 @@ function card(event, { isNew = false } = {}) {
   bottom.className = 'card-bottom';
   (event.catalysts || []).forEach((c) => bottom.append(tag(c, 'tag-catalyst')));
   event.tickers.forEach((t) => bottom.append(tag(t, 'tag-ticker')));
+  readThroughs(event).forEach((impact) => bottom.append(impactTag(impact)));
   event.topics.forEach((t) => bottom.append(tag(t)));
 
   const score = document.createElement('div');
@@ -271,7 +294,7 @@ function wireNotifications() {
 /** Add any tickers this event introduced, redrawing the chip row if it grew. */
 function noteTickers(event) {
   const before = state.tickers.size;
-  event.tickers.forEach((t) => state.tickers.add(t));
+  allTickers(event).forEach((t) => state.tickers.add(t));
   if (state.tickers.size !== before) renderChips();
 }
 
@@ -392,6 +415,7 @@ function openDetail(id) {
   flags.style.marginBottom = '14px';
   (event.catalysts || []).forEach((c) => flags.append(tag(c, 'tag-catalyst')));
   event.tickers.forEach((t) => flags.append(tag(t, 'tag-ticker')));
+  readThroughs(event).forEach((impact) => flags.append(impactTag(impact)));
   event.topics.forEach((t) => flags.append(tag(t)));
   if (event.market_session) {
     flags.append(tag(sessionLabel(event.market_session), 'tag-session'));
@@ -462,6 +486,31 @@ function openDetail(id) {
   wrap.className = 'table-wrap';
   wrap.append(srcTable);
 
+  const impactWrap = document.createElement('div');
+  impactWrap.className = 'table-wrap impact-table';
+  const impactTable = document.createElement('table');
+  impactTable.className = 'table';
+  impactTable.innerHTML =
+    '<thead><tr><th>ticker</th><th>catalyst</th><th>economic path</th><th class="num">confidence</th></tr></thead>';
+  const impactBody = document.createElement('tbody');
+  for (const impact of readThroughs(event)) {
+    const tr = document.createElement('tr');
+    for (const [value, cls] of [
+      [impact.ticker, 'impact-ticker'],
+      [impact.catalyst, ''],
+      [impactPath(impact), 'impact-path'],
+      [`${Math.round(impact.confidence * 100)}%`, 'num'],
+    ]) {
+      const td = document.createElement('td');
+      td.className = cls;
+      td.textContent = value;
+      tr.append(td);
+    }
+    impactBody.append(tr);
+  }
+  impactTable.append(impactBody);
+  impactWrap.append(impactTable);
+
   const meta = document.createElement('p');
   meta.className = 'meta';
   meta.textContent = `id ${event.id}\n${event.canonical_url}\nlatency ${secs(latencyOf(event))} · threshold ${state.service.config.threshold}`;
@@ -475,7 +524,11 @@ function openDetail(id) {
     return p;
   };
 
-  body.append(h, raw, flags, label('score breakdown'), parts, label('sources'), wrap, meta);
+  body.append(h, raw, flags);
+  if (readThroughs(event).length) {
+    body.append(label('economic read-throughs'), impactWrap);
+  }
+  body.append(label('score breakdown'), parts, label('sources'), wrap, meta);
   el.detail.showModal();
 }
 
@@ -651,7 +704,9 @@ async function boot() {
     renderStats();
     if (state.view === 'health') renderHealth();
   });
-  state.service.events.forEach((e) => e.tickers.forEach((t) => state.tickers.add(t)));
+  state.service.events.forEach((event) =>
+    allTickers(event).forEach((ticker) => state.tickers.add(ticker)),
+  );
   renderChips();
   renderFeed();
   renderStats();

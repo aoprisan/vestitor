@@ -114,6 +114,7 @@ async fn watch_config(paths: config::ConfigPaths, cfg: config::ConfigHandle, int
                     filtered_feeds = new.filtered_feeds.iter().filter(|f| f.enabled).count(),
                     tickers = new.tickers.len(),
                     topics = new.topics.len(),
+                    impact_edges = new.impacts.relationships.len(),
                     threshold = new.scoring.threshold,
                     "config reloaded"
                 );

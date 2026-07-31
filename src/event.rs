@@ -1,5 +1,6 @@
 //! The normalized event that every adapter produces and every consumer sees.
 
+use crate::impact::ReadThrough;
 use crate::session::MarketSession;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,10 @@ pub struct Event {
     /// the headline describes no recognized market-moving event type.
     #[serde(default)]
     pub catalysts: Vec<String>,
+    /// Economically linked tickers inferred from the catalyst-gated impact
+    /// graph. Kept separate from direct `tickers` and never used for scoring.
+    #[serde(default)]
+    pub read_through: Vec<ReadThrough>,
     /// U.S. equity session the story broke in (from `ts_published`, falling
     /// back to ingestion time). `None` only on events persisted before this
     /// field existed.

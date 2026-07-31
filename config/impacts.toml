@@ -1,0 +1,125 @@
+# Catalyst-gated economic read-through graph. Edit and save; the service hot
+# reloads this file with the other matching data.
+#
+# Edges are directional: `from` is named by the story (or reached on a prior
+# hop), while `to` is a ticker whose economics can be affected. Confidence is
+# the strength of the relationship, not a price prediction. Catalyst severity
+# and multi-hop decay are applied at runtime. Inferred tickers never increase an
+# event's alert score.
+
+max_hops = 2
+min_confidence = 0.50
+hop_decay = 0.70
+max_results = 8
+
+# AI accelerator demand flows through foundries, memory, networking, servers,
+# and wafer-fab equipment. Gates keep routine product posts from lighting up
+# the whole graph.
+
+[[relationships]]
+from = "NVDA"
+to = "TSM"
+relationship = "foundry dependency"
+confidence = 0.95
+catalysts = ["guidance", "earnings", "contract", "incident", "regulatory"]
+
+[[relationships]]
+from = "NVDA"
+to = "MU"
+relationship = "HBM demand"
+confidence = 0.86
+catalysts = ["guidance", "earnings", "contract", "incident"]
+
+[[relationships]]
+from = "NVDA"
+to = "AVGO"
+relationship = "AI networking demand"
+confidence = 0.78
+catalysts = ["guidance", "earnings", "contract"]
+
+[[relationships]]
+from = "NVDA"
+to = "SMCI"
+relationship = "AI server demand"
+confidence = 0.74
+catalysts = ["guidance", "earnings", "contract", "incident"]
+
+[[relationships]]
+from = "NVDA"
+to = "DELL"
+relationship = "AI server demand"
+confidence = 0.68
+catalysts = ["guidance", "earnings", "contract"]
+
+[[relationships]]
+from = "AMD"
+to = "TSM"
+relationship = "foundry dependency"
+confidence = 0.92
+catalysts = ["guidance", "earnings", "contract", "incident", "regulatory"]
+
+[[relationships]]
+from = "AMD"
+to = "MU"
+relationship = "accelerator memory demand"
+confidence = 0.70
+catalysts = ["guidance", "earnings", "contract"]
+
+[[relationships]]
+from = "TSM"
+to = "ASML"
+relationship = "lithography demand"
+confidence = 0.88
+catalysts = ["guidance", "earnings", "contract", "incident", "regulatory"]
+
+[[relationships]]
+from = "TSM"
+to = "AMAT"
+relationship = "wafer-fab equipment demand"
+confidence = 0.82
+catalysts = ["guidance", "earnings", "contract", "incident", "regulatory"]
+
+[[relationships]]
+from = "TSM"
+to = "LRCX"
+relationship = "wafer-fab equipment demand"
+confidence = 0.80
+catalysts = ["guidance", "earnings", "contract", "incident", "regulatory"]
+
+[[relationships]]
+from = "TSM"
+to = "KLAC"
+relationship = "process-control demand"
+confidence = 0.76
+catalysts = ["guidance", "earnings", "contract", "incident", "regulatory"]
+
+# Hyperscaler capex guidance is a demand signal for accelerator and networking
+# suppliers. These links intentionally require guidance, earnings, or contracts.
+
+[[relationships]]
+from = "MSFT"
+to = "NVDA"
+relationship = "AI infrastructure demand"
+confidence = 0.82
+catalysts = ["guidance", "earnings", "contract"]
+
+[[relationships]]
+from = "GOOGL"
+to = "NVDA"
+relationship = "AI infrastructure demand"
+confidence = 0.70
+catalysts = ["guidance", "earnings", "contract"]
+
+[[relationships]]
+from = "AMZN"
+to = "NVDA"
+relationship = "AI infrastructure demand"
+confidence = 0.72
+catalysts = ["guidance", "earnings", "contract"]
+
+[[relationships]]
+from = "META"
+to = "NVDA"
+relationship = "AI infrastructure demand"
+confidence = 0.84
+catalysts = ["guidance", "earnings", "contract"]

@@ -1,10 +1,11 @@
-//! TOML configuration, split across three files so the two you actually edit
-//! day to day (tickers, topics) are separate from service wiring.
+//! TOML configuration, split across four files so matching data and the impact
+//! graph are separate from service wiring.
 //!
 //! Everything here is hot-reloaded: a background task stats the files and
 //! swaps in a new [`Config`] on change. A file that fails to parse is logged
 //! and ignored — the running config is never replaced with a broken one.
 
+use crate::impact::ImpactConfig;
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,9 @@ pub struct Config {
     /// Loaded from topics.toml, merged in at load time.
     #[serde(skip)]
     pub topics: BTreeMap<String, Vec<String>>,
+    /// Loaded from impacts.toml, merged in at load time.
+    #[serde(skip)]
+    pub impacts: ImpactConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -291,12 +295,13 @@ fn d_backoff_max() -> u64 {
     600
 }
 
-/// The three files that make up a configuration.
+/// The four files that make up a configuration.
 #[derive(Debug, Clone)]
 pub struct ConfigPaths {
     pub main: PathBuf,
     pub tickers: PathBuf,
     pub topics: PathBuf,
+    pub impacts: PathBuf,
 }
 
 impl ConfigPaths {
@@ -306,12 +311,13 @@ impl ConfigPaths {
         Self {
             tickers: dir.join("tickers.toml"),
             topics: dir.join("topics.toml"),
+            impacts: dir.join("impacts.toml"),
             main,
         }
     }
 
-    fn all(&self) -> [&Path; 3] {
-        [&self.main, &self.tickers, &self.topics]
+    fn all(&self) -> [&Path; 4] {
+        [&self.main, &self.tickers, &self.topics, &self.impacts]
     }
 
     /// Fingerprint used to detect edits. Missing files fingerprint as absent
@@ -338,9 +344,19 @@ pub fn load(paths: &ConfigPaths) -> Result<Config> {
 
     cfg.tickers = load_keyword_file(&paths.tickers, "tickers")?;
     cfg.topics = load_keyword_file(&paths.topics, "topics")?;
+    cfg.impacts = load_impact_file(&paths.impacts)?;
 
     validate(&cfg)?;
     Ok(cfg)
+}
+
+fn load_impact_file(path: &Path) -> Result<ImpactConfig> {
+    if !path.exists() {
+        return Ok(ImpactConfig::default());
+    }
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
 /// Both keyword files use the same shape: `[section]` then `KEY = ["alias", ...]`.
@@ -454,6 +470,71 @@ fn validate(cfg: &Config) -> Result<()> {
             "scoring.priority_catalysts references unknown catalyst class {class:?} — known: {}",
             crate::catalyst::known_classes().join(", ")
         );
+    }
+    anyhow::ensure!(
+        (1..=3).contains(&cfg.impacts.max_hops),
+        "impacts.max_hops must be within 1..=3, got {}",
+        cfg.impacts.max_hops
+    );
+    anyhow::ensure!(
+        (0.0..=1.0).contains(&cfg.impacts.min_confidence),
+        "impacts.min_confidence must be within 0.0..=1.0, got {}",
+        cfg.impacts.min_confidence
+    );
+    anyhow::ensure!(
+        (0.0..=1.0).contains(&cfg.impacts.hop_decay),
+        "impacts.hop_decay must be within 0.0..=1.0, got {}",
+        cfg.impacts.hop_decay
+    );
+    anyhow::ensure!(
+        cfg.impacts.max_results > 0,
+        "impacts.max_results must be positive"
+    );
+    let mut impact_edges = std::collections::HashSet::new();
+    for edge in &cfg.impacts.relationships {
+        anyhow::ensure!(
+            cfg.tickers.contains_key(&edge.from),
+            "impact edge references unknown from ticker {:?}",
+            edge.from
+        );
+        anyhow::ensure!(
+            cfg.tickers.contains_key(&edge.to),
+            "impact edge references unknown to ticker {:?}",
+            edge.to
+        );
+        anyhow::ensure!(
+            edge.from != edge.to,
+            "impact edge cannot point {:?} to itself",
+            edge.from
+        );
+        anyhow::ensure!(
+            !edge.relationship.trim().is_empty(),
+            "impact edge {:?} -> {:?} has an empty relationship",
+            edge.from,
+            edge.to
+        );
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&edge.confidence),
+            "impact edge {:?} -> {:?} confidence must be within 0.0..=1.0",
+            edge.from,
+            edge.to
+        );
+        anyhow::ensure!(
+            impact_edges.insert((&edge.from, &edge.to, &edge.relationship)),
+            "duplicate impact edge {:?} -> {:?} ({:?})",
+            edge.from,
+            edge.to,
+            edge.relationship
+        );
+        for class in &edge.catalysts {
+            anyhow::ensure!(
+                crate::catalyst::is_known_class(class),
+                "impact edge {:?} -> {:?} references unknown catalyst {:?}",
+                edge.from,
+                edge.to,
+                class
+            );
+        }
     }
     anyhow::ensure!(
         cfg.scoring.corroboration_window_mins >= 0,

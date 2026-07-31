@@ -14,6 +14,7 @@ pub mod enrich;
 pub mod event;
 pub mod health;
 pub mod http;
+pub mod impact;
 pub mod normalize;
 pub mod pipeline;
 pub mod probe;

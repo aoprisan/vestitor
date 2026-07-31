@@ -300,6 +300,7 @@ mod tests {
             truthsocial: vec![],
             tickers: BTreeMap::from([("NVDA".to_string(), vec!["nvidia".to_string()])]),
             topics: BTreeMap::from([("semis".to_string(), vec!["chip".to_string()])]),
+            impacts: Default::default(),
         }
     }
 
@@ -320,6 +321,7 @@ mod tests {
             sources: vec![],
             score_parts: BTreeMap::new(),
             catalysts: vec![],
+            read_through: vec![],
             market_session: None,
         }
     }

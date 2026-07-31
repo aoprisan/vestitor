@@ -150,6 +150,7 @@ mod tests {
             sources: vec![],
             score_parts: BTreeMap::new(),
             catalysts: vec![],
+            read_through: vec![],
             market_session: None,
         }
     }

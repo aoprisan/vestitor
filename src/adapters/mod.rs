@@ -379,6 +379,7 @@ mod tests {
             truthsocial: vec![],
             tickers: Default::default(),
             topics: Default::default(),
+            impacts: Default::default(),
         }
     }
 
