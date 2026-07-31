@@ -35,6 +35,12 @@ pub struct ScoreInput<'a> {
     pub raw_text: &'a str,
     pub ts_published: Option<DateTime<Utc>>,
     pub now: DateTime<Utc>,
+    /// Strongest detected catalyst severity (`catalyst::max_severity`), 0.0
+    /// when the headline matches no recognized event class.
+    pub catalyst_severity: f64,
+    /// Distinct sources that reported this story within the corroboration
+    /// window. 1 for a single-source story.
+    pub corroborating_sources: usize,
 }
 
 pub struct Scored {
@@ -45,9 +51,12 @@ pub struct Scored {
 /// Alert policy is deliberately separate from score calibration. Priority topics
 /// such as Hormuz must wake the trader even when a broad-news headline has no
 /// mapped single-name ticker, while stale backfill must never wake anyone.
+/// Priority catalyst classes work the same way: a fresh trading halt alerts
+/// regardless of what the numeric score worked out to.
 pub fn should_alert(
     score: f64,
     topics: &[String],
+    catalysts: &[String],
     ts_published: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
     cfg: &ScoringConfig,
@@ -64,6 +73,9 @@ pub fn should_alert(
         || topics
             .iter()
             .any(|topic| cfg.priority_topics.contains(topic))
+        || catalysts
+            .iter()
+            .any(|class| cfg.priority_catalysts.contains(class))
 }
 
 /// Primary sources move markets; aggregators repeat them minutes later.
@@ -129,6 +141,23 @@ fn hard_numbers_component(title: &str, raw_text: &str) -> f64 {
     score.min(1.0)
 }
 
+/// The catalyst severity is already 0.0..=1.0; clamp defends against a future
+/// taxonomy edit, not current inputs.
+fn catalyst_component(severity: f64) -> f64 {
+    severity.clamp(0.0, 1.0)
+}
+
+/// Independent confirmation arriving fast is the strongest tell that a story
+/// is real and market-moving. One source is no corroboration at all; the
+/// second buys most of the confidence; beyond three adds nothing.
+fn corroboration_component(sources: usize) -> f64 {
+    match sources {
+        0 | 1 => 0.0,
+        2 => 0.7,
+        _ => 1.0,
+    }
+}
+
 /// Exponential decay on publication age. Without a publication timestamp we
 /// return a neutral 0.5 rather than assuming the item is fresh.
 fn recency_component(
@@ -157,13 +186,23 @@ pub fn score(input: &ScoreInput, cfg: &ScoringConfig) -> Scored {
     let ticker_match = ticker_component(input.tickers);
     let hard_numbers = hard_numbers_component(input.title, input.raw_text);
     let recency = recency_component(input.ts_published, input.now, cfg.recency_halflife_mins);
+    let catalyst = catalyst_component(input.catalyst_severity);
+    let corroboration = corroboration_component(input.corroborating_sources);
 
     let weighted = source_tier * w.source_tier
         + topic_match * w.topic_match
         + ticker_match * w.ticker_match
         + hard_numbers * w.hard_numbers
-        + recency * w.recency;
-    let total_weight = w.source_tier + w.topic_match + w.ticker_match + w.hard_numbers + w.recency;
+        + recency * w.recency
+        + catalyst * w.catalyst
+        + corroboration * w.corroboration;
+    let total_weight = w.source_tier
+        + w.topic_match
+        + w.ticker_match
+        + w.hard_numbers
+        + w.recency
+        + w.catalyst
+        + w.corroboration;
 
     // Validated non-zero at config load; guard anyway so a hot-reloaded config
     // can never divide by zero in the hot path.
@@ -179,6 +218,8 @@ pub fn score(input: &ScoreInput, cfg: &ScoringConfig) -> Scored {
         ("ticker_match".to_string(), round4(ticker_match)),
         ("hard_numbers".to_string(), round4(hard_numbers)),
         ("recency".to_string(), round4(recency)),
+        ("catalyst".to_string(), round4(catalyst)),
+        ("corroboration".to_string(), round4(corroboration)),
         ("total".to_string(), round4(score)),
     ]);
 
@@ -208,13 +249,19 @@ mod tests {
                 ticker_match: 0.25,
                 hard_numbers: 0.10,
                 recency: 0.15,
+                catalyst: 0.15,
+                corroboration: 0.10,
             },
             recency_halflife_mins: 45.0,
             priority_topics: vec!["hormuz".into()],
+            priority_catalysts: vec!["halt".into()],
             max_alert_age_mins: 15,
+            corroboration_window_mins: 30,
         }
     }
 
+    /// Runs real catalyst detection on the title, exactly as the pipeline
+    /// does, so the calibration these tests pin is the shipped behavior.
     fn input<'a>(
         tier: u8,
         topics: &'a [String],
@@ -231,6 +278,8 @@ mod tests {
             raw_text: "",
             ts_published: Some(now - chrono::Duration::minutes(age_mins)),
             now,
+            catalyst_severity: crate::catalyst::max_severity(&crate::catalyst::detect(title, "")),
+            corroborating_sources: 1,
         }
     }
 
@@ -290,7 +339,7 @@ mod tests {
 
         let cases = [
             (
-                "tier-1, ticker, topic, dollar figure",
+                "tier-1, ticker, topic, dollar figure, guidance catalyst",
                 score(
                     &input(
                         1,
@@ -301,16 +350,16 @@ mod tests {
                     ),
                     &cfg(),
                 ),
-                0.89,
+                0.82,
                 true,
             ),
             (
-                "tier-1, on-topic, no ticker, no numbers",
+                "tier-1, on-topic, no ticker, no numbers, no catalyst",
                 score(
                     &input(1, &topics, &[], "Company issues a statement", 0),
                     &cfg(),
                 ),
-                0.59,
+                0.47,
                 false,
             ),
             (
@@ -319,7 +368,7 @@ mod tests {
                     &input(3, &[], &[], "Some thoughts on the chip cycle", 0),
                     &cfg(),
                 ),
-                0.25,
+                0.20,
                 false,
             ),
         ];
@@ -368,6 +417,8 @@ mod tests {
             "ticker_match",
             "hard_numbers",
             "recency",
+            "catalyst",
+            "corroboration",
             "total",
         ] {
             assert!(s.parts.contains_key(key), "missing {key}");
@@ -393,6 +444,7 @@ mod tests {
         assert!(should_alert(
             0.35,
             &["hormuz".into()],
+            &[],
             Some(now - chrono::Duration::minutes(1)),
             now,
             &cfg
@@ -406,9 +458,87 @@ mod tests {
         assert!(!should_alert(
             0.99,
             &["hormuz".into()],
+            &["halt".into()],
             Some(now - chrono::Duration::minutes(16)),
             now,
             &cfg
         ));
+    }
+
+    #[test]
+    fn a_fresh_priority_catalyst_alerts_below_the_numeric_threshold() {
+        let cfg = cfg();
+        let now = Utc::now();
+        // A trading halt from an untiered blog with no mapped ticker still
+        // wakes the trader; a non-priority catalyst class does not.
+        assert!(should_alert(
+            0.30,
+            &[],
+            &["halt".into()],
+            Some(now - chrono::Duration::minutes(1)),
+            now,
+            &cfg
+        ));
+        assert!(!should_alert(
+            0.30,
+            &[],
+            &["contract".into()],
+            Some(now - chrono::Duration::minutes(1)),
+            now,
+            &cfg
+        ));
+    }
+
+    #[test]
+    fn a_catalyst_outranks_a_price_tag() {
+        // The failure mode this component exists to fix: digit-driven scoring
+        // ranked a product announcement with a price above a CEO resignation.
+        let topics = vec!["semis".to_string()];
+        let tickers = vec!["NVDA".to_string()];
+        let resignation = score(
+            &input(1, &topics, &tickers, "Nvidia CEO Jensen Huang resigns", 0),
+            &cfg(),
+        );
+        let product = score(
+            &input(
+                1,
+                &topics,
+                &tickers,
+                "Nvidia announces new GeForce card at $599",
+                0,
+            ),
+            &cfg(),
+        );
+        assert!(
+            resignation.score > product.score,
+            "resignation {} must outrank product news {}",
+            resignation.score,
+            product.score
+        );
+        assert!(
+            resignation.score >= cfg().threshold,
+            "a tier-1 exec change must alert, got {}",
+            resignation.score
+        );
+    }
+
+    #[test]
+    fn corroboration_raises_the_score_monotonically() {
+        let topics = vec!["semis".to_string()];
+        let tickers = vec!["NVDA".to_string()];
+        let mut single = input(1, &topics, &tickers, "Nvidia cuts guidance", 0);
+        let mut double = input(1, &topics, &tickers, "Nvidia cuts guidance", 0);
+        let mut triple = input(1, &topics, &tickers, "Nvidia cuts guidance", 0);
+        single.corroborating_sources = 1;
+        double.corroborating_sources = 2;
+        triple.corroborating_sources = 3;
+
+        let s1 = score(&single, &cfg());
+        let s2 = score(&double, &cfg());
+        let s3 = score(&triple, &cfg());
+        assert!(s1.score < s2.score && s2.score < s3.score);
+        assert_eq!(s1.parts["corroboration"], 0.0);
+        assert_eq!(s2.parts["corroboration"], 0.7);
+        assert_eq!(s3.parts["corroboration"], 1.0);
     }
 }

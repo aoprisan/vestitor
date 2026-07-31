@@ -12,6 +12,7 @@ just run                  # start the service
 open http://localhost:8787/
 just probe                # fetch every source once, report what actually works
 just probe-source asml-news
+just replay               # re-score recorded history under the current config
 curl -N localhost:8787/stream
 just check                # fmt + clippy -D warnings + tests
 just web                  # debug-mode alias; opens on the same port
@@ -108,7 +109,7 @@ one.
 
 ### Event schema
 
-As specified, plus two additive fields:
+As specified, plus additive fields:
 
 | field | notes |
 |---|---|
@@ -119,11 +120,13 @@ As specified, plus two additive fields:
 | `title`, `canonical_url`, `raw_text` | `raw_text` is HTML-stripped |
 | `topics`, `tickers` | from `topics.toml` / `tickers.toml` plus the source's declared topics |
 | `score` | 0.0–1.0 |
-| `alerted` | fresh and (`score >= scoring.threshold` or a configured priority topic matched) |
+| `alerted` | fresh and (`score >= scoring.threshold` or a configured priority topic/catalyst matched) |
 | **`sources`** | *added* — every source that reported this story, with its own URL and timestamps. This is where "the same story from three wires" lands. |
 | **`score_parts`** | *added* — per-component score breakdown, so any score is explainable after the fact without re-deriving it. |
+| **`catalysts`** | *added* — detected market-moving event classes (`guidance`, `mna`, `halt`, `exec_change`, ...), strongest first. See "Catalysts". |
+| **`market_session`** | *added* — U.S. equity session the story broke in: `pre_market`, `regular`, `after_hours` or `closed`, against the real NYSE calendar. See "Market sessions". |
 
-Both are additive; nothing specified was removed or renamed.
+All are additive; nothing specified was removed or renamed.
 
 ### HTTP
 
@@ -179,7 +182,7 @@ retracted.
 
 ### Scoring
 
-Weighted mean of five components, each 0.0–1.0, weights in config:
+Weighted mean of seven components, each 0.0–1.0, weights in config:
 
 | component | rule |
 |---|---|
@@ -188,17 +191,65 @@ Weighted mean of five components, each 0.0–1.0, weights in config:
 | `ticker_match` | 0 = 0.0, 1 = 0.8, 2+ = 1.0 |
 | `hard_numbers` | currency/percent symbols, magnitude words, digits — weighted toward digits **in the headline** |
 | `recency` | exponential decay, `recency_halflife_mins`. No `ts_published` → neutral 0.5, not "fresh" |
+| `catalyst` | severity of the strongest detected catalyst class (see "Catalysts"); 0.0 when none |
+| `corroboration` | distinct sources inside `corroboration_window_mins` of first sighting: 1 = 0.0, 2 = 0.7, 3+ = 1.0 |
 
 Calibration against the shipped `threshold = 0.62`:
 
-- tier-1 newsroom, one ticker, one topic, a dollar figure → **0.89, alerts**
-- tier-1 newsroom, on-topic, no ticker, no numbers → **0.59, stored, no alert**
-- tier-3 blog, nothing tagged → **0.25, stored, no alert**
+- tier-1 newsroom, one ticker, one topic, a dollar figure, guidance catalyst → **0.82, alerts**
+- tier-1 newsroom, on-topic, no ticker, no numbers, no catalyst → **0.47, stored, no alert**
+- tier-3 blog, nothing tagged → **0.20, stored, no alert**
 
-Two tests pin these thresholds so the calibration cannot silently drift.
+Tests pin these thresholds so the calibration cannot silently drift, plus one
+more property worth naming: a tier-1 "CEO resigns" headline — no digits at all —
+now outranks a product announcement with a price tag, which digit-driven
+scoring alone got exactly backwards.
+
 Everything is stored regardless of score. Fresh `priority_topics` (Hormuz by
-default) bypass the numeric threshold, while anything older than
-`max_alert_age_mins` remains history and cannot alert.
+default) and fresh `priority_catalysts` (`halt` by default) bypass the numeric
+threshold, while anything older than `max_alert_age_mins` remains history and
+cannot alert.
+
+### Catalysts
+
+`catalyst.rs` classifies what *kind* of event a headline describes — the thing
+a 0DTE trader actually keys on. Eleven classes, each with a severity feeding
+the `catalyst` score component: `halt` and `bankruptcy` (1.0), `mna` (0.95),
+`guidance` (0.9), `regulatory` and `exec_change` (0.85), `incident` and
+`offering` (0.8), `earnings` (0.75), `capital_return` (0.7), `contract`
+(0.65). Detection is the same machinery as topic tagging: normalized keyword
+phrases, word-boundary safe, no model, no network. A phrase found only in body
+text scores 0.6× its severity — wire summaries quote background that is not
+the story. When several wordings of one story merge, the event keeps the union
+of every source's detected classes.
+
+### Market sessions
+
+Every event carries the U.S. equity session it broke in, computed against the
+real NYSE calendar: weekends, all nine holidays (Good Friday included — Easter
+is computed, not hardcoded), observed shifts, 13:00 ET early closes, and
+DST-correct Eastern time. `pre_market` is 04:00–09:30 ET, `regular`
+09:30–16:00, `after_hours` 16:00–20:00, `closed` otherwise. The console shows
+a chip for anything outside regular hours, because "tradeable right now"
+versus "gaps the open" is the first question every alert raises.
+
+### Replay: tune the config against recorded history
+
+```sh
+cargo run --release -- replay            # last 24h, current config
+just replay                              # same thing
+cargo run --release -- replay --hours 72 --limit 30
+```
+
+Editing scoring weights, the threshold, priority topics or catalysts was a
+leap of faith: change a number, find out next week whether alerts improved.
+`vestitor replay` closes that loop offline. It re-runs enrichment, catalyst
+detection and scoring over the persisted JSONL exactly as the pipeline would,
+evaluates the alert policy *at each event's original ingestion time* (so
+freshness is judged on the historical clock, not the replay wall clock), and
+prints the diff: alerts recorded vs alerts under the current config, which
+events flip in each direction, catalyst class counts, and the largest score
+moves. Read-only — no store writes, no SSE, no polling.
 
 ### Restart behaviour
 

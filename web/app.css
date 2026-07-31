@@ -456,6 +456,26 @@ main {
   border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
 }
 
+/* Catalyst class of the event (guidance, mna, halt, ...) — the "why this
+   matters" chip, so it reads hotter than a topic tag. */
+.tag-catalyst {
+  color: var(--alert);
+  border-color: color-mix(in srgb, var(--alert) 45%, var(--line));
+  font-weight: 600;
+}
+
+.tag-session {
+  color: var(--fg-dim);
+}
+
+/* Card-top chip for events landing outside regular trading hours. */
+.session {
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--fg-faint);
+}
+
 .score {
   display: flex;
   align-items: center;

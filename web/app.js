@@ -65,6 +65,11 @@ function latencyOf(event) {
   return d < 0 ? null : d;
 }
 
+/** Human label for a market session; only non-regular sessions are shown. */
+function sessionLabel(session) {
+  return { pre_market: 'pre-mkt', after_hours: 'after-hrs', closed: 'mkt closed' }[session] || session;
+}
+
 function tag(text, cls = '') {
   const s = document.createElement('span');
   s.className = `tag ${cls}`.trim();
@@ -118,6 +123,12 @@ function card(event, { isNew = false } = {}) {
       textContent: `+${event.sources.length - 1} corroborating`,
     }));
   }
+  if (event.market_session && event.market_session !== 'regular') {
+    top.append(Object.assign(document.createElement('span'), {
+      className: 'session',
+      textContent: sessionLabel(event.market_session),
+    }));
+  }
   if (event.alerted) {
     top.append(Object.assign(document.createElement('span'), {
       className: 'flag',
@@ -131,6 +142,7 @@ function card(event, { isNew = false } = {}) {
 
   const bottom = document.createElement('div');
   bottom.className = 'card-bottom';
+  (event.catalysts || []).forEach((c) => bottom.append(tag(c, 'tag-catalyst')));
   event.tickers.forEach((t) => bottom.append(tag(t, 'tag-ticker')));
   event.topics.forEach((t) => bottom.append(tag(t)));
 
@@ -378,8 +390,12 @@ function openDetail(id) {
   const flags = document.createElement('div');
   flags.className = 'card-bottom';
   flags.style.marginBottom = '14px';
+  (event.catalysts || []).forEach((c) => flags.append(tag(c, 'tag-catalyst')));
   event.tickers.forEach((t) => flags.append(tag(t, 'tag-ticker')));
   event.topics.forEach((t) => flags.append(tag(t)));
+  if (event.market_session) {
+    flags.append(tag(sessionLabel(event.market_session), 'tag-session'));
+  }
   if (event.alerted) {
     flags.append(Object.assign(document.createElement('span'), {
       className: 'flag',
@@ -390,7 +406,10 @@ function openDetail(id) {
 
   const parts = document.createElement('div');
   parts.className = 'parts';
-  const order = ['source_tier', 'topic_match', 'ticker_match', 'hard_numbers', 'recency', 'total'];
+  const order = [
+    'source_tier', 'topic_match', 'ticker_match', 'hard_numbers',
+    'recency', 'catalyst', 'corroboration', 'total',
+  ];
   const weights = state.service.config.weights;
   for (const key of order) {
     const value = event.score_parts[key] ?? 0;

@@ -51,15 +51,33 @@ threshold = 0.62
 recency_halflife_mins = 45.0
 # A fresh match for one of these topics bypasses the numeric threshold.
 priority_topics = ["hormuz"]
+# Catalyst classes that bypass the numeric threshold when fresh, same as
+# priority topics. A trading halt should wake the trader even from a source
+# with no mapped ticker. Known classes: halt, bankruptcy, mna, guidance,
+# regulatory, exec_change, incident, offering, earnings, capital_return,
+# contract. A typo here fails config validation loudly.
+priority_catalysts = ["halt"]
 # Backfill remains visible as history, but cannot generate stale alerts.
 max_alert_age_mins = 15
+# Additional sources arriving within this window of the first sighting count
+# as corroboration momentum. A pickup hours later is archival, not signal.
+corroboration_window_mins = 30
 
+# After editing anything in [scoring], run `vestitor replay` to see the alert
+# diff against recorded history before trusting the change live.
 [scoring.weights]
 source_tier = 0.30
 topic_match = 0.20
 ticker_match = 0.25
 hard_numbers = 0.10
 recency = 0.15
+# What kind of event the headline describes (guidance cut, M&A, halt, CEO
+# departure, ...). This is what lets "CEO resigns" outrank a product
+# announcement with a price tag in it.
+catalyst = 0.15
+# Independent same-story confirmation arriving inside the corroboration
+# window: 1 source = 0.0, 2 = 0.7, 3+ = 1.0.
+corroboration = 0.10
 
 [backoff]
 base_secs = 5

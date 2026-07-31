@@ -1,5 +1,6 @@
 //! The normalized event that every adapter produces and every consumer sees.
 
+use crate::session::MarketSession;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,6 +37,15 @@ pub struct Event {
     /// Per-component scoring breakdown, so a score is always explainable.
     #[serde(default)]
     pub score_parts: BTreeMap<String, f64>,
+    /// Detected catalyst classes, strongest first (see `catalyst`). Empty when
+    /// the headline describes no recognized market-moving event type.
+    #[serde(default)]
+    pub catalysts: Vec<String>,
+    /// U.S. equity session the story broke in (from `ts_published`, falling
+    /// back to ingestion time). `None` only on events persisted before this
+    /// field existed.
+    #[serde(default)]
+    pub market_session: Option<MarketSession>,
 }
 
 impl Event {
