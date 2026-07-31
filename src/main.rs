@@ -35,11 +35,11 @@ enum Command {
     /// Re-score persisted events under the current config and report the
     /// alert diff.
     ///
-    /// Edit scoring weights, the threshold, priority topics or catalysts in
-    /// config, then run this to see — before going live — which recorded
-    /// events would newly alert, which would stop alerting, and where scores
-    /// moved most. Freshness is judged at each event's original ingestion
-    /// time, so the only variable is the config.
+    /// Edit scoring, ignition, or claim-collision settings, then run this to
+    /// see — before going live — which recorded events would newly alert,
+    /// which would stop alerting, and where scores moved most. Freshness is
+    /// judged at each record's observation time, so the only variable is the
+    /// config.
     Replay {
         /// How many hours of persisted history to replay.
         #[arg(long, default_value_t = 24)]

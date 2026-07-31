@@ -7,15 +7,17 @@
 use crate::adapters::source_specs;
 use crate::bus::Bus;
 use crate::catalyst;
+use crate::claim_collision;
 use crate::config::Config;
 use crate::config::ConfigHandle;
 use crate::dedup::{DedupIndex, Match};
 use crate::enrich::{match_haystack, match_keys, match_tickers, merge_topics};
 use crate::event::{Event, RawItem, SourceRef, event_id};
 use crate::health::HealthRegistry;
+use crate::ignition;
 use crate::impact;
 use crate::normalize::{canonicalize_url, normalize_title};
-use crate::score::{ScoreInput, score, should_alert};
+use crate::score::{ScoreInput, fresh_for_alert, score, should_alert};
 use crate::session::session_at;
 use crate::store::Store;
 use chrono::{DateTime, Utc};
@@ -81,8 +83,26 @@ impl Pipeline {
                         .any(|source| enabled.contains(&source.source))
             })
             .collect();
+        let mut history = Vec::with_capacity(events.len());
         for event in &mut events {
             refresh_event(event, &cfg);
+            event.ignition = ignition::detect(event, &history, event.ts_ingested, &cfg.ignition);
+            let collisions = claim_collision::detect_collisions(
+                event,
+                &history,
+                event.ts_ingested,
+                &cfg.claim_collision,
+            );
+            if !collisions.is_empty() {
+                event.claim_collisions = collisions;
+            }
+            if fresh_for_alert(event.ts_published, event.ts_ingested, &cfg.scoring)
+                && (ignition::should_alert(&event.ignition)
+                    || claim_collision::should_alert(&event.claim_collisions, &cfg.claim_collision))
+            {
+                event.alerted = true;
+            }
+            history.push(event.clone());
         }
         let count = events.len();
 
@@ -220,7 +240,7 @@ impl Pipeline {
             },
             &cfg.scoring,
         );
-        let alerted = should_alert(
+        let score_alert = should_alert(
             scored.score,
             &topics,
             &catalysts,
@@ -229,7 +249,7 @@ impl Pipeline {
             &cfg.scoring,
         );
 
-        let event = Event {
+        let mut event = Event {
             id: id.clone(),
             ts_published: item.ts_published,
             ts_ingested: now,
@@ -240,7 +260,7 @@ impl Pipeline {
             topics,
             tickers,
             score: scored.score,
-            alerted,
+            alerted: score_alert,
             sources: vec![SourceRef {
                 source: adapter_id.to_string(),
                 url: canonical_url.clone(),
@@ -251,7 +271,21 @@ impl Pipeline {
             catalysts,
             read_through,
             market_session: Some(session_at(item.ts_published.unwrap_or(now))),
+            ignition: vec![],
+            claim_collisions: vec![],
         };
+
+        let history = self
+            .index
+            .lock()
+            .await
+            .events_since(now - chrono::Duration::minutes(history_window_mins(&cfg)));
+        event.ignition = ignition::detect(&event, &history, now, &cfg.ignition);
+        event.claim_collisions =
+            claim_collision::detect_collisions(&event, &history, now, &cfg.claim_collision);
+        event.alerted |= fresh_for_alert(item.ts_published, now, &cfg.scoring)
+            && (ignition::should_alert(&event.ignition)
+                || claim_collision::should_alert(&event.claim_collisions, &cfg.claim_collision));
 
         if let Some(latency) = event.latency_secs()
             && latency <= cfg.scoring.max_alert_age_mins.max(0) as f64 * 60.0
@@ -392,12 +426,27 @@ impl Pipeline {
             now,
             &cfg.scoring,
         );
+        let history = self
+            .index
+            .lock()
+            .await
+            .events_since(now - chrono::Duration::minutes(history_window_mins(&cfg)));
+        event.ignition = ignition::detect(&event, &history, now, &cfg.ignition);
+        let collisions =
+            claim_collision::detect_collisions(&event, &history, now, &cfg.claim_collision);
+        if !collisions.is_empty() {
+            event.claim_collisions = collisions;
+        }
+        let ignition_alert = fresh_for_alert(item.ts_published, now, &cfg.scoring)
+            && ignition::should_alert(&event.ignition);
+        let collision_alert = fresh_for_alert(item.ts_published, now, &cfg.scoring)
+            && claim_collision::should_alert(&event.claim_collisions, &cfg.claim_collision);
         // Corroboration never retracts an alert. A content revision is different:
         // its own freshness decides whether it should notify again.
         event.alerted = if revised {
-            current_alert
+            current_alert || ignition_alert || collision_alert
         } else {
-            event.alerted || current_alert
+            event.alerted || current_alert || ignition_alert || collision_alert
         };
 
         if let Some(published) = item.ts_published {
@@ -433,6 +482,13 @@ impl Pipeline {
             _ => url.to_string(),
         }
     }
+}
+
+fn history_window_mins(cfg: &Config) -> i64 {
+    cfg.ignition
+        .window_mins
+        .max(cfg.claim_collision.window_mins)
+        .max(1)
 }
 
 /// Union of catalyst detections across several wordings of the same story,

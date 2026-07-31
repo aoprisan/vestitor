@@ -141,15 +141,41 @@ try {
     tickers: [],
     topics: ['hormuz'],
   }, env);
+  await notificationApi.showAlertNotification({
+    id: 'ignition-1',
+    title: 'Third Nvidia development in ten minutes',
+    source: 'wire-b',
+    canonical_url: 'https://example.com/ignition',
+    tickers: ['NVDA'],
+    topics: ['semis'],
+    ignition: [{ ticker: 'NVDA', state: 'surging', intensity: 0.73 }],
+  }, env);
+  const ignitionBody = shown?.options?.body;
+  await notificationApi.showAlertNotification({
+    id: 'collision-1',
+    title: 'Nvidia cuts guidance after earlier raise report',
+    source: 'wire-b',
+    canonical_url: 'https://example.com/collision',
+    tickers: ['NVDA'],
+    topics: ['semis'],
+    claim_collisions: [{
+      ticker: 'NVDA',
+      axis: 'guidance',
+      confidence: 0.81,
+      kind: 'cross_source',
+    }],
+  }, env);
   if (
     permission !== 'granted'
     || !delivered
-    || shown?.title !== 'Hormuz shipping lane closes'
-    || shown?.options?.data?.url !== 'https://example.com/story'
+    || !ignitionBody?.startsWith('IGNITION NVDA 73%')
+    || shown?.title !== 'Nvidia cuts guidance after earlier raise report'
+    || shown?.options?.data?.url !== 'https://example.com/collision'
+    || !shown?.options?.body?.startsWith('COLLISION NVDA guidance 81%')
   ) {
-    fail('native notification permission/delivery did not preserve the live alert');
+    fail('native notification delivery did not preserve ignition/collision context and destination');
   } else {
-    ok('native notification permission and service-worker delivery preserve the alert destination');
+    ok('native notification delivery preserves ignition/collision context and alert destination');
   }
 } catch (err) {
   fail(`native notification behavior check failed: ${err.message}`);

@@ -61,11 +61,7 @@ pub fn should_alert(
     now: DateTime<Utc>,
     cfg: &ScoringConfig,
 ) -> bool {
-    let fresh = ts_published.is_none_or(|published| {
-        let age_secs = now.signed_duration_since(published).num_seconds();
-        age_secs <= cfg.max_alert_age_mins.saturating_mul(60)
-    });
-    if !fresh {
+    if !fresh_for_alert(ts_published, now, cfg) {
         return false;
     }
 
@@ -76,6 +72,20 @@ pub fn should_alert(
         || catalysts
             .iter()
             .any(|class| cfg.priority_catalysts.contains(class))
+}
+
+/// Shared freshness gate for every alert path, including sequence-level
+/// ignition. Historical backfill may be informative but must never wake the
+/// trader merely because it completes an old narrative.
+pub fn fresh_for_alert(
+    ts_published: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    cfg: &ScoringConfig,
+) -> bool {
+    ts_published.is_none_or(|published| {
+        let age_secs = now.signed_duration_since(published).num_seconds();
+        age_secs <= cfg.max_alert_age_mins.saturating_mul(60)
+    })
 }
 
 /// Primary sources move markets; aggregators repeat them minutes later.

@@ -38,7 +38,7 @@ impl Store {
         let mut line = serde_json::to_string(event).context("serializing event")?;
         line.push('\n');
 
-        let path = self.path_for(event.ts_ingested.date_naive());
+        let path = self.path_for(event.last_observed_at().date_naive());
         let _guard = self.write_lock.lock().await;
 
         let mut file = tokio::fs::OpenOptions::new()
@@ -62,8 +62,22 @@ impl Store {
     /// This is what makes a restart quiet: it rebuilds the dedup index from disk
     /// so a re-poll of the same feed recognizes everything it already has.
     pub fn load_since(&self, hours: i64) -> Result<Vec<Event>> {
-        let cutoff = Utc::now() - Duration::hours(hours.max(0));
         let mut by_id: HashMap<String, Event> = HashMap::new();
+        for event in self.load_records_since(hours)? {
+            by_id.insert(event.id.clone(), event);
+        }
+
+        let mut events: Vec<Event> = by_id.into_values().collect();
+        events.sort_by_key(|e| e.ts_ingested);
+        Ok(events)
+    }
+
+    /// Every persisted revision inside the window, oldest first. Replay uses
+    /// this instead of the last-wins view so a same-URL claim reversal remains
+    /// observable and can be evaluated under current collision settings.
+    pub fn load_records_since(&self, hours: i64) -> Result<Vec<Event>> {
+        let cutoff = Utc::now() - Duration::hours(hours.max(0));
+        let mut events = Vec::new();
 
         for path in self.files_covering(cutoff)? {
             let Ok(text) = std::fs::read_to_string(&path) else {
@@ -83,21 +97,20 @@ impl Store {
                         error = %err,
                         "skipping malformed jsonl record"
                     ),
-                    Ok(event) if event.ts_ingested >= cutoff => {
-                        by_id.insert(event.id.clone(), event);
+                    Ok(event) if event.last_observed_at() >= cutoff => {
+                        events.push(event);
                     }
                     Ok(_) => {}
                 }
             }
         }
 
-        let mut events: Vec<Event> = by_id.into_values().collect();
-        events.sort_by_key(|e| e.ts_ingested);
+        events.sort_by_key(Event::last_observed_at);
         Ok(events)
     }
 
     /// Day files that could contain events at or after `cutoff`. Includes the day
-    /// before the cutoff, since a record's file is chosen by ingestion date.
+    /// before the cutoff, since a record's file is chosen by latest observation.
     fn files_covering(&self, cutoff: DateTime<Utc>) -> Result<Vec<PathBuf>> {
         let first = (cutoff - Duration::days(1)).date_naive();
         let mut files: Vec<(NaiveDate, PathBuf)> = Vec::new();
@@ -131,7 +144,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::Event;
+    use crate::event::{Event, SourceRef};
     use std::collections::BTreeMap;
 
     fn event(id: &str, ts: DateTime<Utc>) -> Event {
@@ -152,6 +165,8 @@ mod tests {
             catalysts: vec![],
             read_through: vec![],
             market_session: None,
+            ignition: vec![],
+            claim_collisions: vec![],
         }
     }
 
@@ -178,6 +193,9 @@ mod tests {
         assert_eq!(loaded.len(), 2, "duplicate id must collapse to one record");
         let a = loaded.iter().find(|e| e.id == "a").unwrap();
         assert_eq!(a.score, 0.9, "later record must win");
+
+        let records = store.load_records_since(24).unwrap();
+        assert_eq!(records.len(), 3, "replay must retain the updated revision");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -219,6 +237,36 @@ mod tests {
         let loaded = store.load_since(24).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, "good");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_recent_revision_of_an_old_story_is_stored_and_loaded_as_recent() {
+        let dir = tempdir("recent-revision");
+        let store = Store::new(&dir).unwrap();
+        let old_time = Utc::now() - Duration::days(2);
+        let old = event("long-lived", old_time);
+        store.append(&old).await.unwrap();
+
+        let mut revision = old.clone();
+        revision.score = 0.9;
+        revision.sources = vec![SourceRef {
+            source: "test".into(),
+            url: revision.canonical_url.clone(),
+            ts_published: None,
+            ts_ingested: Utc::now(),
+        }];
+        store.append(&revision).await.unwrap();
+
+        let records = store.load_records_since(1).unwrap();
+        assert_eq!(
+            records.len(),
+            1,
+            "only the recent revision is in the window"
+        );
+        assert_eq!(records[0].score, 0.9);
+        assert_eq!(store.load_since(1).unwrap().len(), 1);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

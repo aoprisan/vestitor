@@ -120,12 +120,14 @@ As specified, plus additive fields:
 | `title`, `canonical_url`, `raw_text` | `raw_text` is HTML-stripped |
 | `topics`, `tickers` | from `topics.toml` / `tickers.toml` plus the source's declared topics |
 | `score` | 0.0–1.0 |
-| `alerted` | fresh and (`score >= scoring.threshold` or a configured priority topic/catalyst matched) |
+| `alerted` | fresh and (score threshold, configured priority, surging Narrative Ignition, or high-confidence Claim Collision matched) |
 | **`sources`** | *added* — every source that reported this story, with its own URL and timestamps. This is where "the same story from three wires" lands. |
 | **`score_parts`** | *added* — per-component score breakdown, so any score is explainable after the fact without re-deriving it. |
 | **`catalysts`** | *added* — detected market-moving event classes (`guidance`, `mna`, `halt`, `exec_change`, ...), strongest first. See "Catalysts". |
 | **`read_through`** | *added* — catalyst-gated, economically linked tickers with confidence and the exact graph path that produced each inference. See "Economic read-throughs". |
 | **`market_session`** | *added* — U.S. equity session the story broke in: `pre_market`, `regular`, `after_hours` or `closed`, against the real NYSE calendar. See "Market sessions". |
+| **`ignition`** | *added* — cross-story ticker acceleration with state, intensity, independent-source breadth, direct/read-through exposure and the exact weighted evidence. See "Narrative Ignition". |
+| **`claim_collisions`** | *added* — opposing directional claims about the same ticker, classified as a cross-source conflict or same-source reversal with both exact evidence records. See "Claim Collision". |
 
 All are additive; nothing specified was removed or renamed.
 
@@ -241,6 +243,73 @@ ticker survives. Inferred tickers remain separate from direct `tickers` and
 **never increase the alert score**. The console renders them as dashed cyan
 chips and exposes the full reasoning path in event details.
 
+### Narrative Ignition: when weak headlines form a strong sequence
+
+Single-story scoring misses a common intraday pattern: no individual headline
+looks decisive, but several distinct developments around one name arrive in a
+short interval. Narrative Ignition evaluates that sequence after deduplication,
+so repeated copies of one story cannot inflate it.
+
+For every ticker in a new event, the pipeline gathers distinct events from the
+rolling `ignition.window_mins` window. Each item contributes:
+
+```
+(0.55 + 0.45 × event_score) × exposure_confidence × time_decay
+```
+
+Direct ticker mentions have `1.0` exposure confidence. Optional economic
+read-throughs contribute their graph confidence multiplied by
+`ignition.inferred_weight`, so supply-chain context helps without equaling a
+direct disclosure. Time decay is an exponential half-life. The resulting mass
+is normalized by `min_events` into a 0–1 intensity.
+
+Signals progress through three inspectable states:
+
+- `building`: at least two distinct stories, but not enough event/source breadth;
+- `active`: the configured event and source minimums are met;
+- `surging`: breadth is met and intensity crosses `alert_intensity`.
+
+A fresh `surging` signal alerts even when the current headline's own score is
+below threshold. By default this requires three distinct stories from at least
+two sources in 45 minutes; one noisy feed cannot manufacture a surge. Every
+signal persists its evidence headlines, URLs, source, age-adjusted weight, and
+whether exposure was direct or inferred. The console uses a purple ignition
+treatment and expands the complete evidence trail in event details.
+
+All thresholds are hot-reloaded under `[ignition]`. Config files created before
+this feature default it off rather than silently acquiring a new alert path;
+the shipped config opts in explicitly. Replay re-evaluates
+historical sequences chronologically, so tuning the window or intensity does
+not require experimenting live.
+
+### Claim Collision: disagreement is its own signal
+
+Text similarity is dangerous around directional financial claims. “Nvidia
+raises guidance” and “Nvidia cuts guidance” are nearly identical strings but
+economic opposites; a conventional fuzzy deduplicator can erase the second as a
+duplicate. Claim Collision checks directional posture before fuzzy matching, so
+opposing claims always remain distinct events.
+
+Seven deliberately narrow axes are recognized: `guidance`, `earnings`,
+`regulatory`, `transaction`, `operations`, `capital_return`, and `contract`.
+Each has explicit favorable/adverse phrases. A headline containing both sides
+is treated as nuanced and skipped rather than forced into a direction; body-only
+phrases carry 0.6 confidence. Generic sentiment is never used.
+
+For a new direct-ticker claim, the pipeline searches the rolling
+`claim_collision.window_mins` history for the strongest opposing claim on the
+same axis and ticker. Confidence combines exact-phrase confidence, headline
+quality, and exponential time decay. Disjoint source sets produce
+`cross_source`; an overlapping source set produces `reversal`. A fresh pair
+above `alert_confidence` alerts even when the current event score is below the
+normal threshold.
+
+Every collision persists the two headlines, URLs, sources, matched phrases,
+directions, observation times, distance in minutes, and final confidence. Same-
+URL revisions are retained in replay’s record-level history rather than lost to
+the store’s normal last-write-wins restart view. Older configs remain opted out;
+the shipped config enables `[claim_collision]` explicitly.
+
 ### Market sessions
 
 Every event carries the U.S. equity session it broke in, computed against the
@@ -259,15 +328,14 @@ just replay                              # same thing
 cargo run --release -- replay --hours 72 --limit 30
 ```
 
-Editing scoring weights, the threshold, priority topics or catalysts was a
-leap of faith: change a number, find out next week whether alerts improved.
-`vestitor replay` closes that loop offline. It re-runs enrichment, catalyst
-detection and scoring over the persisted JSONL exactly as the pipeline would,
-evaluates the alert policy *at each event's original ingestion time* (so
-freshness is judged on the historical clock, not the replay wall clock), and
-prints the diff: alerts recorded vs alerts under the current config, which
-events flip in each direction, catalyst class counts, and the largest score
-moves. Read-only — no store writes, no SSE, no polling.
+Editing scoring, ignition, or collision settings was a leap of faith: change a
+number, find out next week whether alerts improved. `vestitor replay` closes
+that loop offline. It re-runs enrichment, catalyst detection, scoring, narrative
+sequences, and opposing-claim pairing over every persisted record—including
+same-ID revisions—exactly as the pipeline would. Alert freshness is evaluated
+at each record's observation time, not the replay wall clock. The report adds
+ignition and claim-collision counts to the alert diff, catalyst counts, and
+largest score moves. Read-only — no store writes, no SSE, no polling.
 
 ### Restart behaviour
 
@@ -282,7 +350,7 @@ without emitting known events.
 
 ## Configuration
 
-Three files in `config/`, all hot-reloaded.
+Four files in `config/`, all hot-reloaded.
 
 ### `vestitor.toml`
 
@@ -307,6 +375,8 @@ Three files in `config/`, all hot-reloaded.
 | `scoring.priority_topics` | `["hormuz"]` | Fresh matches alert regardless of numeric score. |
 | `scoring.max_alert_age_mins` | 15 | Older items are history, never alerts or latency samples. |
 | `scoring.weights.*` | see above | Need not sum to 1; normalized by their total. |
+| `ignition.*` | see Narrative Ignition | Distinct-story acceleration window, breadth, decay, and alert intensity. |
+| `claim_collision.*` | see Claim Collision | Opposing-claim window, decay, confidence threshold, and result cap. |
 | `backoff.base_secs` / `max_secs` | 5 / 600 | |
 
 Per feed: `id` (unique, keys health and dedup state), `url`, `tier`, `topics`,

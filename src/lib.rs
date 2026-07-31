@@ -8,12 +8,14 @@
 pub mod adapters;
 pub mod bus;
 pub mod catalyst;
+pub mod claim_collision;
 pub mod config;
 pub mod dedup;
 pub mod enrich;
 pub mod event;
 pub mod health;
 pub mod http;
+pub mod ignition;
 pub mod impact;
 pub mod normalize;
 pub mod pipeline;

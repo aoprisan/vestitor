@@ -38,7 +38,7 @@ probe-source source:
     cargo run --release -- --config {{config}} probe --source {{source}}
 
 # Re-score persisted history under the current config and print the alert diff.
-# Run after editing [scoring] to see the impact before trusting it live.
+# Run after editing [scoring], [ignition], or [claim_collision].
 replay hours="24":
     cargo run --release -- --config {{config}} replay --hours {{hours}}
 

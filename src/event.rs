@@ -1,5 +1,7 @@
 //! The normalized event that every adapter produces and every consumer sees.
 
+use crate::claim_collision::ClaimCollision;
+use crate::ignition::IgnitionSignal;
 use crate::impact::ReadThrough;
 use crate::session::MarketSession;
 use chrono::{DateTime, Utc};
@@ -51,6 +53,12 @@ pub struct Event {
     /// field existed.
     #[serde(default)]
     pub market_session: Option<MarketSession>,
+    /// Cross-story ticker acceleration, with exact evidence and decay weights.
+    #[serde(default)]
+    pub ignition: Vec<IgnitionSignal>,
+    /// Opposing directional claims about the same ticker and event axis.
+    #[serde(default)]
+    pub claim_collisions: Vec<ClaimCollision>,
 }
 
 impl Event {
@@ -63,6 +71,17 @@ impl Event {
         // Clock skew at the source can produce a future timestamp; a negative
         // latency is not a measurement, so drop it rather than report a lie.
         if secs < 0.0 { None } else { Some(secs) }
+    }
+
+    /// Latest observation represented by this snapshot. `ts_ingested` is the
+    /// story's first-seen time and intentionally stays stable across merges;
+    /// revisions need this separate clock for storage and chronological replay.
+    pub fn last_observed_at(&self) -> DateTime<Utc> {
+        self.sources
+            .iter()
+            .map(|source| source.ts_ingested)
+            .max()
+            .unwrap_or(self.ts_ingested)
     }
 }
 

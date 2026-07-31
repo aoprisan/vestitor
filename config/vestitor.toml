@@ -83,6 +83,32 @@ corroboration = 0.10
 base_secs = 5
 max_secs = 600
 
+# Cross-story acceleration. Unlike corroboration, these are distinct headlines
+# that share a ticker (directly or through the economic impact graph). A single
+# feed cannot manufacture a surge: at least two independent sources are needed.
+[ignition]
+enabled = true
+window_mins = 45
+half_life_mins = 45.0
+min_events = 3
+min_sources = 2
+alert_intensity = 0.65
+max_evidence = 5
+max_signals = 3
+include_read_through = true
+# Supply-chain inference is useful context but intentionally contributes less
+# than a headline that names the ticker directly.
+inferred_weight = 0.65
+
+# Directional contradictions across distinct stories. This catches both
+# independent sources disagreeing and one source reversing its own claim.
+[claim_collision]
+enabled = true
+window_mins = 240
+half_life_mins = 120.0
+alert_confidence = 0.55
+max_results = 3
+
 
 # ---------------------------------------------------------------------------
 # Feeds

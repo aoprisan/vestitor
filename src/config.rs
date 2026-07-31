@@ -28,6 +28,13 @@ pub struct Config {
     pub dedup: DedupConfig,
     pub scoring: ScoringConfig,
     pub backoff: BackoffConfig,
+    /// Cross-story ticker acceleration. Defaulted for older configs.
+    #[serde(default = "d_legacy_ignition")]
+    pub ignition: IgnitionConfig,
+    /// Opposing directional claims across distinct events. Older configs stay
+    /// opted out until they add the explicit table.
+    #[serde(default = "d_legacy_claim_collision")]
+    pub claim_collision: ClaimCollisionConfig,
     #[serde(default)]
     pub feeds: Vec<FeedConfig>,
     #[serde(default)]
@@ -44,6 +51,73 @@ pub struct Config {
     /// Loaded from impacts.toml, merged in at load time.
     #[serde(skip)]
     pub impacts: ImpactConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IgnitionConfig {
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    #[serde(default = "d_ignition_window")]
+    pub window_mins: i64,
+    #[serde(default = "d_ignition_halflife")]
+    pub half_life_mins: f64,
+    #[serde(default = "d_ignition_events")]
+    pub min_events: usize,
+    #[serde(default = "d_ignition_sources")]
+    pub min_sources: usize,
+    #[serde(default = "d_ignition_alert")]
+    pub alert_intensity: f64,
+    #[serde(default = "d_ignition_evidence")]
+    pub max_evidence: usize,
+    #[serde(default = "d_ignition_signals")]
+    pub max_signals: usize,
+    #[serde(default = "d_true")]
+    pub include_read_through: bool,
+    #[serde(default = "d_ignition_inferred_weight")]
+    pub inferred_weight: f64,
+}
+
+impl Default for IgnitionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            window_mins: d_ignition_window(),
+            half_life_mins: d_ignition_halflife(),
+            min_events: d_ignition_events(),
+            min_sources: d_ignition_sources(),
+            alert_intensity: d_ignition_alert(),
+            max_evidence: d_ignition_evidence(),
+            max_signals: d_ignition_signals(),
+            include_read_through: true,
+            inferred_weight: d_ignition_inferred_weight(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimCollisionConfig {
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    #[serde(default = "d_collision_window")]
+    pub window_mins: i64,
+    #[serde(default = "d_collision_halflife")]
+    pub half_life_mins: f64,
+    #[serde(default = "d_collision_alert")]
+    pub alert_confidence: f64,
+    #[serde(default = "d_collision_results")]
+    pub max_results: usize,
+}
+
+impl Default for ClaimCollisionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            window_mins: d_collision_window(),
+            half_life_mins: d_collision_halflife(),
+            alert_confidence: d_collision_alert(),
+            max_results: d_collision_results(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,6 +368,56 @@ fn d_backoff_base() -> u64 {
 fn d_backoff_max() -> u64 {
     600
 }
+fn d_ignition_window() -> i64 {
+    45
+}
+fn d_ignition_halflife() -> f64 {
+    45.0
+}
+fn d_ignition_events() -> usize {
+    3
+}
+fn d_ignition_sources() -> usize {
+    2
+}
+fn d_ignition_alert() -> f64 {
+    0.65
+}
+fn d_ignition_evidence() -> usize {
+    5
+}
+fn d_ignition_signals() -> usize {
+    3
+}
+fn d_ignition_inferred_weight() -> f64 {
+    0.65
+}
+/// An older config that has no `[ignition]` block must not silently acquire a
+/// new alert path on upgrade. The shipped config opts in explicitly.
+fn d_legacy_ignition() -> IgnitionConfig {
+    IgnitionConfig {
+        enabled: false,
+        ..IgnitionConfig::default()
+    }
+}
+fn d_collision_window() -> i64 {
+    240
+}
+fn d_collision_halflife() -> f64 {
+    120.0
+}
+fn d_collision_alert() -> f64 {
+    0.55
+}
+fn d_collision_results() -> usize {
+    3
+}
+fn d_legacy_claim_collision() -> ClaimCollisionConfig {
+    ClaimCollisionConfig {
+        enabled: false,
+        ..ClaimCollisionConfig::default()
+    }
+}
 
 /// The four files that make up a configuration.
 #[derive(Debug, Clone)]
@@ -539,6 +663,54 @@ fn validate(cfg: &Config) -> Result<()> {
     anyhow::ensure!(
         cfg.scoring.corroboration_window_mins >= 0,
         "scoring.corroboration_window_mins must be non-negative"
+    );
+    anyhow::ensure!(
+        cfg.ignition.window_mins > 0,
+        "ignition.window_mins must be positive"
+    );
+    anyhow::ensure!(
+        cfg.ignition.half_life_mins > 0.0,
+        "ignition.half_life_mins must be positive"
+    );
+    anyhow::ensure!(
+        cfg.ignition.min_events >= 2,
+        "ignition.min_events must be at least 2"
+    );
+    anyhow::ensure!(
+        cfg.ignition.min_sources >= 2,
+        "ignition.min_sources must be at least 2"
+    );
+    anyhow::ensure!(
+        (0.0..=1.0).contains(&cfg.ignition.alert_intensity),
+        "ignition.alert_intensity must be within 0.0..=1.0"
+    );
+    anyhow::ensure!(
+        cfg.ignition.max_evidence > 0,
+        "ignition.max_evidence must be positive"
+    );
+    anyhow::ensure!(
+        cfg.ignition.max_signals > 0,
+        "ignition.max_signals must be positive"
+    );
+    anyhow::ensure!(
+        (0.0..=1.0).contains(&cfg.ignition.inferred_weight),
+        "ignition.inferred_weight must be within 0.0..=1.0"
+    );
+    anyhow::ensure!(
+        cfg.claim_collision.window_mins > 0,
+        "claim_collision.window_mins must be positive"
+    );
+    anyhow::ensure!(
+        cfg.claim_collision.half_life_mins > 0.0,
+        "claim_collision.half_life_mins must be positive"
+    );
+    anyhow::ensure!(
+        (0.0..=1.0).contains(&cfg.claim_collision.alert_confidence),
+        "claim_collision.alert_confidence must be within 0.0..=1.0"
+    );
+    anyhow::ensure!(
+        cfg.claim_collision.max_results > 0,
+        "claim_collision.max_results must be positive"
     );
     Ok(())
 }

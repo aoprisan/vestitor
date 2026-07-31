@@ -15,9 +15,16 @@ export async function showAlertNotification(event, env = globalThis) {
     return false;
   }
 
+  const surge = (event.ignition || []).find((signal) => signal.state === 'surging');
+  const collision = (event.claim_collisions || [])[0];
   const labels = [...event.tickers, ...event.topics].join(' · ');
+  const prefix = collision
+    ? `COLLISION ${collision.ticker} ${collision.axis} ${Math.round(collision.confidence * 100)}% · `
+    : surge
+      ? `IGNITION ${surge.ticker} ${Math.round(surge.intensity * 100)}% · `
+      : '';
   const options = {
-    body: labels ? `${event.source} · ${labels}` : event.source,
+    body: `${prefix}${labels ? `${event.source} · ${labels}` : event.source}`,
     icon: './icons/icon-192.png',
     badge: './icons/icon-192.png',
     tag: `vestitor-${event.id}`,

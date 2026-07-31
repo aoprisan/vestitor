@@ -98,6 +98,12 @@ impl DedupIndex {
             if !within_time_window(entry, ts_published, cfg.max_time_delta_mins) {
                 continue;
             }
+            // Lexical similarity must never erase an economic contradiction.
+            // "raises guidance" and "cuts guidance" are almost identical
+            // strings but must remain two events for Claim Collision.
+            if crate::claim_collision::titles_have_opposing_claims(&entry.event.title, norm_title) {
+                continue;
+            }
             let similar = strsim::jaro_winkler(norm_title, &entry.norm_title)
                 >= cfg.title_similarity
                 || jaccard(&tokens, &entry.tokens) >= cfg.token_jaccard;
@@ -145,6 +151,16 @@ impl DedupIndex {
 
     pub fn get(&self, id: &str) -> Option<&Event> {
         self.entries.get(id).map(|e| &e.event)
+    }
+
+    /// Snapshot recent distinct events for cross-story analysis. The caller
+    /// receives clones so no index lock is held while doing the calculation.
+    pub fn events_since(&self, cutoff: DateTime<Utc>) -> Vec<Event> {
+        self.entries
+            .values()
+            .filter(|entry| entry.event.ts_ingested >= cutoff)
+            .map(|entry| entry.event.clone())
+            .collect()
     }
 
     pub fn replace(&mut self, event: Event) {
@@ -233,6 +249,8 @@ mod tests {
             catalysts: vec![],
             read_through: vec![],
             market_session: None,
+            ignition: vec![],
+            claim_collisions: vec![],
         }
     }
 
@@ -276,6 +294,27 @@ mod tests {
                 &cfg()
             ),
             Match::New
+        );
+    }
+
+    #[test]
+    fn economically_opposite_headlines_are_not_fuzzy_merged() {
+        let idx = index_with(
+            "Nvidia raises guidance for the fourth quarter",
+            "https://a.com/raise",
+        );
+        let title = "Nvidia cuts guidance for the fourth quarter";
+        assert_eq!(
+            idx.lookup(
+                "other",
+                &normalize_title(title),
+                "https://b.com/cut",
+                "wire-b",
+                None,
+                &cfg()
+            ),
+            Match::New,
+            "near-identical wording must not erase an economic contradiction"
         );
     }
 

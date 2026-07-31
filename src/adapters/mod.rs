@@ -374,6 +374,8 @@ mod tests {
                 base_secs: 5,
                 max_secs: 600,
             },
+            ignition: IgnitionConfig::default(),
+            claim_collision: ClaimCollisionConfig::default(),
             feeds: vec![],
             filtered_feeds: vec![],
             truthsocial: vec![],

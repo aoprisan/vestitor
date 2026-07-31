@@ -3,7 +3,7 @@
 // Only the static shell is cached. API and SSE requests always go to the Rust
 // service so persisted history and health never come from a stale cache.
 
-const CACHE = 'vestitor-live-v2';
+const CACHE = 'vestitor-live-v4';
 
 const SHELL = [
   './',

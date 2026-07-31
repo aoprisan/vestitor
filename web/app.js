@@ -22,10 +22,23 @@ const el = {
   status: $('#status'),
   notifications: $('#notifications'),
   install: $('#install'),
-  statAlerts: $('#stat-alerts'),
-  statEvents: $('#stat-events'),
+  statIgnitions: $('#stat-ignitions'),
+  statCollisions: $('#stat-collisions'),
+  statThreshold: $('#stat-threshold'),
+  statActiveTicker: $('#stat-active-ticker'),
   statP95: $('#stat-p95'),
   statSources: $('#stat-sources'),
+  signalSummary: $('#signal-summary'),
+  modeActionableCount: $('#mode-actionable-count'),
+  modeWatchCount: $('#mode-watch-count'),
+  modeAllCount: $('#mode-all-count'),
+  watchSession: $('#watch-session'),
+  watchTicker: $('#watch-ticker'),
+  watchThreshold: $('#watch-threshold'),
+  watchSources: $('#watch-sources'),
+  watchP95: $('#watch-p95'),
+  ignitionWatch: $('#ignition-watch'),
+  collisionWatch: $('#collision-watch'),
   healthOverall: $('#health-overall'),
   healthRows: $('#health-table tbody'),
   latencyNote: $('#latency-note'),
@@ -41,7 +54,7 @@ const state = {
   tickers: new Set(),
   activeTickers: new Set(),
   query: '',
-  alertsOnly: false,
+  mode: 'watch',
   notified: new Set(),
   view: 'stream',
 };
@@ -81,6 +94,41 @@ function readThroughs(event) {
   return event.read_through || [];
 }
 
+function ignitionSignals(event) {
+  return event.ignition || [];
+}
+
+function surgingSignals(event) {
+  return ignitionSignals(event).filter((signal) => signal.state === 'surging');
+}
+
+function claimCollisions(event) {
+  return event.claim_collisions || [];
+}
+
+function queueClass(event) {
+  if (event.alerted) return 'actionable';
+  const threshold = state.service?.config.threshold ?? 1;
+  return event.score >= Math.max(0, threshold - 0.3) ? 'watch' : 'context';
+}
+
+function scoreDrivers(event) {
+  const labels = {
+    source_tier: 'source tier',
+    topic_match: 'topic match',
+    ticker_match: 'ticker match',
+    hard_numbers: 'hard numbers',
+    recency: 'recency',
+    catalyst: 'catalyst',
+    corroboration: 'corroboration',
+  };
+  return Object.entries(event.score_parts || {})
+    .filter(([key, value]) => key !== 'total' && value > 0)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([key]) => labels[key] || key.replaceAll('_', ' '));
+}
+
 function allTickers(event) {
   return [...event.tickers, ...readThroughs(event).map((impact) => impact.ticker)];
 }
@@ -102,7 +150,9 @@ function impactTag(impact) {
 // --- feed ---------------------------------------------------------------
 
 function matches(event) {
-  if (state.alertsOnly && !event.alerted) return false;
+  const classification = queueClass(event);
+  if (state.mode === 'actionable' && classification !== 'actionable') return false;
+  if (state.mode === 'watch' && classification !== 'watch') return false;
   if (state.activeTickers.size && !allTickers(event).some((t) => state.activeTickers.has(t))) {
     return false;
   }
@@ -112,19 +162,44 @@ function matches(event) {
     event.title.toLowerCase().includes(q) ||
     event.source.toLowerCase().includes(q) ||
     event.raw_text.toLowerCase().includes(q) ||
+    ignitionSignals(event).some((signal) => signal.ticker.toLowerCase().includes(q)) ||
+    claimCollisions(event).some((collision) =>
+      [collision.ticker, collision.axis, collision.prior.matched_phrase, collision.current.matched_phrase]
+        .some((value) => value.toLowerCase().includes(q))) ||
     allTickers(event).some((t) => t.toLowerCase().includes(q)) ||
     event.topics.some((t) => t.toLowerCase().includes(q))
   );
 }
 
-function card(event, { isNew = false } = {}) {
+function card(event, { rank = 1, isNew = false } = {}) {
   const li = document.createElement('li');
-  li.className = `card${event.alerted ? ' is-alert' : ''}${isNew ? ' is-new' : ''}`;
+  const surges = surgingSignals(event);
+  const collisions = claimCollisions(event);
+  const classification = queueClass(event);
+  li.className = `card is-${classification}${event.alerted ? ' is-alert' : ''}${surges.length ? ' has-ignition' : ''}${collisions.length ? ' has-collision' : ''}${isNew ? ' is-new' : ''}`;
   li.dataset.id = event.id;
   li.tabIndex = 0;
   li.setAttribute('role', 'button');
 
   const tier = state.service.sources.find((s) => s.id === event.source)?.tier ?? 3;
+
+  const rankBlock = document.createElement('div');
+  rankBlock.className = 'card-rank';
+  rankBlock.append(
+    Object.assign(document.createElement('strong'), { textContent: String(rank) }),
+    Object.assign(document.createElement('span'), {
+      textContent: collisions.length
+        ? 'collision'
+        : surges.length
+          ? 'ignition'
+          : classification === 'actionable'
+            ? 'alert'
+            : classification,
+    }),
+  );
+
+  const content = document.createElement('div');
+  content.className = 'card-content';
 
   const top = document.createElement('div');
   top.className = 'card-top';
@@ -154,7 +229,7 @@ function card(event, { isNew = false } = {}) {
   if (event.alerted) {
     top.append(Object.assign(document.createElement('span'), {
       className: 'flag',
-      textContent: 'ALERT',
+      textContent: collisions.length ? 'COLLISION' : surges.length ? 'IGNITION' : 'ALERT',
     }));
   }
 
@@ -165,24 +240,58 @@ function card(event, { isNew = false } = {}) {
   const bottom = document.createElement('div');
   bottom.className = 'card-bottom';
   (event.catalysts || []).forEach((c) => bottom.append(tag(c, 'tag-catalyst')));
+  claimCollisions(event).forEach((collision) => {
+    const kind = collision.kind === 'cross_source' ? 'conflict' : 'reversal';
+    const chip = tag(
+      `⇄ ${collision.ticker} ${collision.axis} ${kind} ${Math.round(collision.confidence * 100)}%`,
+      'tag-collision',
+    );
+    chip.title = `${collision.prior.matched_phrase} ⇄ ${collision.current.matched_phrase}`;
+    bottom.append(chip);
+  });
+  ignitionSignals(event).forEach((signal) => {
+    const ignition = tag(
+      `↯ ${signal.ticker} ${signal.state} ${Math.round(signal.intensity * 100)}%`,
+      `tag-ignition is-${signal.state}`,
+    );
+    ignition.title = `${signal.distinct_events} distinct stories · ${signal.distinct_sources} sources · ${signal.window_mins}m window`;
+    bottom.append(ignition);
+  });
   event.tickers.forEach((t) => bottom.append(tag(t, 'tag-ticker')));
   readThroughs(event).forEach((impact) => bottom.append(impactTag(impact)));
   event.topics.forEach((t) => bottom.append(tag(t)));
 
+  const drivers = document.createElement('p');
+  drivers.className = 'card-drivers';
+  const driverLabels = scoreDrivers(event);
+  drivers.textContent = driverLabels.length ? `Drivers: ${driverLabels.join(' · ')}` : 'No positive score drivers';
+
+  content.append(top, title, bottom, drivers);
+
   const score = document.createElement('div');
   score.className = 'score';
+  const scoreValue = document.createElement('strong');
+  scoreValue.textContent = event.score.toFixed(2);
+  const proximity = document.createElement('span');
+  proximity.className = 'proximity';
+  if (event.alerted) {
+    proximity.textContent = collisions.length ? 'claim check' : surges.length ? 'surging' : 'actionable';
+  } else {
+    const points = Math.max(0, Math.round((state.service.config.threshold - event.score) * 100));
+    proximity.textContent = `${points} pts to alert`;
+  }
   const meter = document.createElement('span');
   meter.className = `meter${event.alerted ? ' is-alert' : ''}`;
   meter.style.setProperty('--threshold', `${state.service.config.threshold * 100}%`);
   const fill = document.createElement('i');
   fill.style.width = `${Math.round(event.score * 100)}%`;
   meter.append(fill);
-  score.append(meter, Object.assign(document.createElement('span'), {
-    textContent: event.score.toFixed(2),
-  }));
-  bottom.append(score);
+  const openLabel = document.createElement('span');
+  openLabel.className = 'open-label';
+  openLabel.textContent = 'View evidence →';
+  score.append(scoreValue, proximity, meter, openLabel);
 
-  li.append(top, title, bottom);
+  li.append(rankBlock, content, score);
   return li;
 }
 
@@ -190,49 +299,36 @@ function renderFeed() {
   el.feed.replaceChildren();
   state.cards.clear();
   const visible = state.service.events.filter(matches);
-  for (const event of visible) {
-    const li = card(event);
+  visible.sort((a, b) => {
+    if (state.mode === 'all' && a.alerted !== b.alerted) return Number(b.alerted) - Number(a.alerted);
+    return b.score - a.score || Date.parse(b.ts_ingested) - Date.parse(a.ts_ingested);
+  });
+  for (const [index, event] of visible.entries()) {
+    const li = card(event, { rank: index + 1 });
     state.cards.set(event.id, li);
     el.feed.append(li);
   }
   el.empty.hidden = visible.length > 0;
   if (!visible.length) {
-    el.empty.textContent = state.service.events.length
-      ? 'Nothing matches that filter.'
-      : 'Waiting for the first real event from the configured sources.';
+    const filtered = state.query || state.activeTickers.size;
+    el.empty.textContent = filtered
+      ? 'Nothing matches the current filters.'
+      : state.mode === 'actionable'
+        ? 'No actionable alerts. The desk is quiet; switch to Watch to review the closest developing signals.'
+        : state.mode === 'watch'
+          ? 'No developing signals are close enough to the alert threshold.'
+          : 'Waiting for the first real event from the configured sources.';
   }
 }
 
 function onEvent(kind, event) {
   noteTickers(event);
   if (event.alerted) notifyAlert(event);
-
-  if (kind === 'update') {
-    const existing = state.cards.get(event.id);
-    if (existing) {
-      const replacement = card(event);
-      replacement.classList.add('is-updated');
-      existing.replaceWith(replacement);
-      state.cards.set(event.id, replacement);
-    } else if (matches(event)) {
-      renderFeed();
-    }
-  } else if (matches(event)) {
-    const li = card(event, { isNew: true });
-    state.cards.set(event.id, li);
-    el.feed.prepend(li);
-    el.empty.hidden = true;
-    // The ring is capped; the DOM should not outgrow it either.
-    while (el.feed.children.length > 200) {
-      const last = el.feed.lastElementChild;
-      state.cards.delete(last.dataset.id);
-      last.remove();
-    }
-  }
+  renderFeed();
 
   if (kind === 'event' && event.alerted && !document.hidden && state.view === 'stream') {
     // Nothing noisy: alerts are already visually distinct, this is just a nudge.
-    el.statAlerts.animate?.([{ opacity: 0.3 }, { opacity: 1 }], { duration: 400 });
+    el.signalSummary.animate?.([{ opacity: 0.3 }, { opacity: 1 }], { duration: 400 });
   }
 
   renderStats();
@@ -317,19 +413,115 @@ function renderChips() {
 
 // --- stats and health ---------------------------------------------------
 
+function syncModeControls() {
+  document.querySelectorAll('.queue-mode').forEach((button) => {
+    const active = button.dataset.mode === state.mode;
+    button.classList.toggle('is-active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+  el.alertsOnly.checked = state.mode === 'actionable';
+}
+
+function activeTicker() {
+  const first = state.service.events.find((event) => allTickers(event).length);
+  return first ? allTickers(first)[0] : '—';
+}
+
+function renderSignalRail(container, entries, emptyTitle, emptyBody, type) {
+  container.replaceChildren();
+  if (!entries.length) {
+    const empty = document.createElement('div');
+    empty.className = 'rail-empty';
+    empty.append(
+      Object.assign(document.createElement('strong'), { textContent: emptyTitle }),
+      Object.assign(document.createElement('p'), { textContent: emptyBody }),
+    );
+    container.append(empty);
+    return;
+  }
+
+  for (const { event, signal } of entries.slice(0, 3)) {
+    const button = document.createElement('button');
+    button.className = 'rail-signal';
+    button.dataset.id = event.id;
+    const title = document.createElement('strong');
+    const meta = document.createElement('span');
+    if (type === 'ignition') {
+      title.textContent = `${signal.ticker} · ${signal.state}`;
+      meta.textContent = `${Math.round(signal.intensity * 100)}% · ${signal.distinct_events} stories · ${signal.distinct_sources} sources`;
+    } else {
+      title.textContent = `${signal.ticker} · ${signal.axis}`;
+      meta.textContent = `${Math.round(signal.confidence * 100)}% · ${signal.kind.replace('_', ' ')}`;
+    }
+    const headline = document.createElement('span');
+    headline.className = 'rail-signal-title';
+    headline.textContent = event.title;
+    button.append(title, headline, meta);
+    button.addEventListener('click', () => openDetail(event.id));
+    container.append(button);
+  }
+}
+
 function renderStats() {
   const health = state.service.snapshot();
   const hourAgo = Date.now() - 3600_000;
-  const alerts = state.service.events.filter(
+  const recentEvents = state.service.events.filter(
+    (event) => Date.parse(event.ts_ingested) >= hourAgo,
+  );
+  const alerts = recentEvents.filter(
     (e) => e.alerted && Date.parse(e.ts_ingested) >= hourAgo,
   ).length;
+  const watch = state.service.events.filter((event) => queueClass(event) === 'watch').length;
+  const ignitionEntries = state.service.events.flatMap((event) =>
+    surgingSignals(event).map((signal) => ({ event, signal })),
+  );
+  const collisionEntries = state.service.events.flatMap((event) =>
+    claimCollisions(event).map((signal) => ({ event, signal })),
+  );
+  const ticker = activeTicker();
+  const latestSession = state.service.events[0]?.market_session;
+  const sourcesOk = health.adapters_configured - health.adapters_unhealthy.length;
+  const sourceSummary = `${sourcesOk}/${health.adapters_configured}`;
+  const p95 = secs(health.latency.p95_secs);
 
-  el.statAlerts.textContent = alerts;
-  el.statEvents.textContent = state.service.events.length;
-  el.statP95.textContent = secs(health.latency.p95_secs);
+  el.signalSummary.textContent = alerts
+    ? `${alerts} actionable ${alerts === 1 ? 'alert' : 'alerts'} · ${watch} developing ${watch === 1 ? 'signal' : 'signals'} under watch`
+    : `No actionable alerts · monitoring ${watch} developing ${watch === 1 ? 'signal' : 'signals'}`;
+  el.statThreshold.textContent = state.service.config.threshold.toFixed(2);
+  el.statActiveTicker.textContent = ticker;
+  el.modeActionableCount.textContent = String(state.service.events.filter((event) => event.alerted).length);
+  el.modeWatchCount.textContent = String(watch);
+  el.modeAllCount.textContent = String(state.service.events.length);
+
+  el.statIgnitions.textContent = String(ignitionEntries.length);
+  el.statCollisions.textContent = String(collisionEntries.length);
+  el.statP95.textContent = p95;
   el.statP95.style.color =
     health.latency.within_target === false ? 'var(--alert)' : 'var(--fg)';
-  el.statSources.textContent = `${health.adapters_configured - health.adapters_unhealthy.length}/${health.adapters_configured}`;
+  el.statSources.textContent = sourceSummary;
+
+  el.watchSession.textContent = latestSession ? sessionLabel(latestSession) : 'awaiting event';
+  el.watchTicker.textContent = ticker;
+  el.watchThreshold.textContent = state.service.config.threshold.toFixed(2);
+  el.watchSources.textContent = sourceSummary;
+  el.watchP95.textContent = p95;
+  el.watchSources.className = health.adapters_unhealthy.length ? 'is-bad' : 'is-good';
+
+  renderSignalRail(
+    el.ignitionWatch,
+    ignitionEntries,
+    'No narrative ignition yet',
+    'Independent-source acceleration around a ticker will appear here with exact evidence.',
+    'ignition',
+  );
+  renderSignalRail(
+    el.collisionWatch,
+    collisionEntries,
+    'No claim collisions yet',
+    'Opposing reports or same-source reversals will appear here for review.',
+    'collision',
+  );
+  syncModeControls();
 
   el.status.textContent = health.status;
   el.status.className = `pill pill-${health.status}`;
@@ -414,6 +606,18 @@ function openDetail(id) {
   flags.className = 'card-bottom';
   flags.style.marginBottom = '14px';
   (event.catalysts || []).forEach((c) => flags.append(tag(c, 'tag-catalyst')));
+  claimCollisions(event).forEach((collision) =>
+    flags.append(tag(
+      `⇄ ${collision.ticker} ${collision.axis} ${collision.kind.replace('_', ' ')} ${Math.round(collision.confidence * 100)}%`,
+      'tag-collision',
+    )),
+  );
+  ignitionSignals(event).forEach((signal) =>
+    flags.append(tag(
+      `↯ ${signal.ticker} ${signal.state} ${Math.round(signal.intensity * 100)}%`,
+      `tag-ignition is-${signal.state}`,
+    )),
+  );
   event.tickers.forEach((t) => flags.append(tag(t, 'tag-ticker')));
   readThroughs(event).forEach((impact) => flags.append(impactTag(impact)));
   event.topics.forEach((t) => flags.append(tag(t)));
@@ -424,7 +628,13 @@ function openDetail(id) {
     flags.append(Object.assign(document.createElement('span'), {
       className: 'flag',
       textContent:
-        event.score < state.service.config.threshold ? 'PRIORITY ALERT' : 'ALERT',
+        claimCollisions(event).length
+          ? 'CLAIM COLLISION'
+          : surgingSignals(event).length
+            ? 'IGNITION ALERT'
+          : event.score < state.service.config.threshold
+            ? 'PRIORITY ALERT'
+            : 'ALERT',
     }));
   }
 
@@ -511,6 +721,79 @@ function openDetail(id) {
   impactTable.append(impactBody);
   impactWrap.append(impactTable);
 
+  const ignitionWrap = document.createElement('div');
+  ignitionWrap.className = 'ignition-detail';
+  for (const signal of ignitionSignals(event)) {
+    const section = document.createElement('section');
+    section.className = `ignition-signal is-${signal.state}`;
+    const heading = document.createElement('div');
+    heading.className = 'ignition-heading';
+    heading.append(
+      Object.assign(document.createElement('strong'), {
+        textContent: `↯ ${signal.ticker} · ${signal.state}`,
+      }),
+      Object.assign(document.createElement('span'), {
+        textContent: `${Math.round(signal.intensity * 100)}% intensity`,
+      }),
+    );
+    const summary = document.createElement('p');
+    summary.textContent = `${signal.distinct_events} distinct stories from ${signal.distinct_sources} sources inside ${signal.window_mins} minutes`;
+    const list = document.createElement('ol');
+    list.className = 'ignition-evidence';
+    for (const evidence of signal.evidence) {
+      const item = document.createElement('li');
+      const link = document.createElement('a');
+      link.href = evidence.canonical_url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = evidence.title;
+      const meta = document.createElement('span');
+      meta.textContent = `${evidence.source} · ${ago(evidence.ts_ingested)} · ${evidence.exposure.replace('_', ' ')} ${Math.round(evidence.exposure_confidence * 100)}% · weight ${evidence.weight.toFixed(2)}`;
+      item.append(link, meta);
+      list.append(item);
+    }
+    section.append(heading, summary, list);
+    ignitionWrap.append(section);
+  }
+
+  const collisionWrap = document.createElement('div');
+  collisionWrap.className = 'collision-detail';
+  for (const collision of claimCollisions(event)) {
+    const section = document.createElement('section');
+    section.className = 'collision-signal';
+    const heading = document.createElement('div');
+    heading.className = 'collision-heading';
+    heading.append(
+      Object.assign(document.createElement('strong'), {
+        textContent: `⇄ ${collision.ticker} · ${collision.axis}`,
+      }),
+      Object.assign(document.createElement('span'), {
+        textContent: `${collision.kind.replace('_', ' ')} · ${Math.round(collision.confidence * 100)}%`,
+      }),
+    );
+    const comparison = document.createElement('div');
+    comparison.className = 'collision-comparison';
+    for (const [side, evidence] of [['prior', collision.prior], ['current', collision.current]]) {
+      const claim = document.createElement('div');
+      claim.className = `collision-claim is-${evidence.direction}`;
+      const label = document.createElement('span');
+      label.textContent = `${side} · ${evidence.direction} · “${evidence.matched_phrase}”`;
+      const link = document.createElement('a');
+      link.href = evidence.canonical_url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = evidence.title;
+      const meta = document.createElement('small');
+      meta.textContent = `${evidence.source} · ${ago(evidence.ts_ingested)} · phrase confidence ${Math.round(evidence.confidence * 100)}%`;
+      claim.append(label, link, meta);
+      comparison.append(claim);
+    }
+    const timing = document.createElement('p');
+    timing.textContent = `${collision.minutes_apart} minutes apart. “Cross source” means independent source sets; “reversal” means the source changed its own directional claim.`;
+    section.append(heading, comparison, timing);
+    collisionWrap.append(section);
+  }
+
   const meta = document.createElement('p');
   meta.className = 'meta';
   meta.textContent = `id ${event.id}\n${event.canonical_url}\nlatency ${secs(latencyOf(event))} · threshold ${state.service.config.threshold}`;
@@ -525,11 +808,21 @@ function openDetail(id) {
   };
 
   body.append(h, raw, flags);
+  if (claimCollisions(event).length) {
+    body.append(label('claim collision'), collisionWrap);
+  }
+  if (ignitionSignals(event).length) {
+    body.append(label('narrative ignition'), ignitionWrap);
+  }
   if (readThroughs(event).length) {
     body.append(label('economic read-throughs'), impactWrap);
   }
   body.append(label('score breakdown'), parts, label('sources'), wrap, meta);
   el.detail.showModal();
+  // A reused dialog retains its scroll offset after close. Always reveal the
+  // title and close control when a different event is opened, especially on
+  // short mobile viewports.
+  el.detail.scrollTop = 0;
 }
 
 // --- shell --------------------------------------------------------------
@@ -594,7 +887,8 @@ function wireControls() {
   });
 
   el.alertsOnly.addEventListener('change', () => {
-    state.alertsOnly = el.alertsOnly.checked;
+    state.mode = el.alertsOnly.checked ? 'actionable' : 'all';
+    syncModeControls();
     renderFeed();
   });
 
@@ -707,6 +1001,11 @@ async function boot() {
   state.service.events.forEach((event) =>
     allTickers(event).forEach((ticker) => state.tickers.add(ticker)),
   );
+  state.mode = state.service.events.some((event) => event.alerted)
+    ? 'actionable'
+    : state.service.events.some((event) => queueClass(event) === 'watch')
+      ? 'watch'
+      : 'all';
   renderChips();
   renderFeed();
   renderStats();
@@ -728,3 +1027,10 @@ async function boot() {
 }
 
 boot();
+  document.querySelectorAll('.queue-mode').forEach((button) => {
+    button.addEventListener('click', () => {
+      state.mode = button.dataset.mode;
+      syncModeControls();
+      renderFeed();
+    });
+  });

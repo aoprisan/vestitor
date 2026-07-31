@@ -111,6 +111,8 @@ mod tests {
             catalysts: vec![],
             read_through: vec![],
             market_session: None,
+            ignition: vec![],
+            claim_collisions: vec![],
         }
     }
 

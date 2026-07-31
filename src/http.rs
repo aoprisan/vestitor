@@ -71,6 +71,8 @@ async fn presentation_config(State(state): State<AppState>) -> axum::Json<serde_
             "min_confidence": cfg.impacts.min_confidence,
             "relationships": cfg.impacts.relationships.len(),
         },
+        "ignition": cfg.ignition,
+        "claim_collision": cfg.claim_collision,
         "recent_capacity": cfg.ingest.recent_capacity,
         "sources": sources,
     }))

@@ -50,31 +50,89 @@
 
     <main>
       <section id="view-stream" class="view" role="tabpanel">
-        <div class="stats" id="stats">
-          <div class="stat"><span class="stat-k">alerts</span><span class="stat-v" id="stat-alerts">0</span></div>
-          <div class="stat"><span class="stat-k">events</span><span class="stat-v" id="stat-events">0</span></div>
-          <div class="stat"><span class="stat-k">p95 latency</span><span class="stat-v" id="stat-p95">—</span></div>
-          <div class="stat"><span class="stat-k">sources ok</span><span class="stat-v" id="stat-sources">—</span></div>
+        <header class="desk-head">
+          <div>
+            <h1>Signal desk</h1>
+            <p id="signal-summary">Connecting to the decision queue…</p>
+          </div>
+          <dl class="desk-metrics">
+            <div><dt>alert threshold</dt><dd id="stat-threshold">—</dd></div>
+            <div><dt>sources ok</dt><dd id="stat-sources">—</dd></div>
+            <div><dt>p95 latency</dt><dd id="stat-p95">—</dd></div>
+            <div><dt>active ticker</dt><dd id="stat-active-ticker">—</dd></div>
+          </dl>
+        </header>
+
+        <div class="signal-workspace">
+          <section class="queue-panel" aria-labelledby="queue-title">
+            <div class="queue-head">
+              <h2 id="queue-title">Decision queue</h2>
+              <div class="queue-modes" aria-label="Queue mode">
+                <button class="queue-mode" data-mode="actionable" aria-pressed="false">
+                  Actionable <span id="mode-actionable-count">0</span>
+                </button>
+                <button class="queue-mode is-active" data-mode="watch" aria-pressed="true">
+                  Watch <span id="mode-watch-count">0</span>
+                </button>
+                <button class="queue-mode" data-mode="all" aria-pressed="false">
+                  All <span id="mode-all-count">0</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="controls queue-controls">
+              <input
+                id="q"
+                type="search"
+                placeholder="Filter by title, ticker, topic or source  ( / )"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <label class="check"
+                ><input type="checkbox" id="alerts-only" /><span>alerts only</span></label
+              >
+              <button id="pause" class="btn" aria-pressed="false">Pause</button>
+            </div>
+
+            <div class="ticker-filter">
+              <span>Ticker</span>
+              <div id="chips" class="chips" aria-label="Ticker filters"></div>
+            </div>
+
+            <div class="queue-columns" aria-hidden="true">
+              <span>rank</span><span>event</span><span>score / proximity</span>
+            </div>
+            <ul id="feed" class="feed" aria-live="polite" aria-relevant="additions"></ul>
+            <p id="empty" class="empty" hidden>Nothing matches that filter.</p>
+          </section>
+
+          <aside class="signal-rail" aria-label="Market and evidence watch">
+            <section class="rail-panel market-watch">
+              <h2>Market watch</h2>
+              <dl class="rail-kv">
+                <div><dt>session</dt><dd id="watch-session">—</dd></div>
+                <div><dt>active ticker</dt><dd id="watch-ticker">—</dd></div>
+                <div><dt>alert threshold</dt><dd id="watch-threshold">—</dd></div>
+                <div><dt>sources healthy</dt><dd id="watch-sources">—</dd></div>
+                <div><dt>p95 latency</dt><dd id="watch-p95">—</dd></div>
+              </dl>
+            </section>
+
+            <section class="rail-panel rail-ignition">
+              <div class="rail-heading">
+                <h2>Developing narratives</h2><span id="stat-ignitions">0</span>
+              </div>
+              <div id="ignition-watch" class="rail-content"></div>
+            </section>
+
+            <section class="rail-panel rail-collision">
+              <div class="rail-heading">
+                <h2>Claim checks</h2><span id="stat-collisions">0</span>
+              </div>
+              <div id="collision-watch" class="rail-content"></div>
+            </section>
+          </aside>
         </div>
-
-        <div class="controls">
-          <input
-            id="q"
-            type="search"
-            placeholder="filter by title, ticker, topic or source  ( / )"
-            autocomplete="off"
-            spellcheck="false"
-          />
-          <label class="check"
-            ><input type="checkbox" id="alerts-only" /><span>alerts only</span></label
-          >
-          <button id="pause" class="btn" aria-pressed="false">Pause</button>
-        </div>
-
-        <div id="chips" class="chips" aria-label="Ticker filters"></div>
-
-        <ul id="feed" class="feed" aria-live="polite" aria-relevant="additions"></ul>
-        <p id="empty" class="empty" hidden>Nothing matches that filter.</p>
       </section>
 
       <section id="view-health" class="view" role="tabpanel" hidden>
@@ -133,6 +191,15 @@
             <li>
               The shared pipeline canonicalizes, enriches, deduplicates, scores, persists and
               publishes every accepted story.
+            </li>
+            <li>
+              Narrative Ignition detects when distinct headlines from independent sources
+              accelerate around one ticker. Its decay, source breadth, direct and supply-chain
+              exposure, and exact evidence remain inspectable on every signal.
+            </li>
+            <li>
+              Claim Collision keeps economically opposing headlines separate and flags either a
+              cross-source dispute or a same-source reversal with the exact phrases on both sides.
             </li>
             <li>
               Stream semantics: <code>event</code> for a new story, <code>update</code> when an

@@ -11,12 +11,14 @@
 //!
 //! Read-only: no store writes, no SSE publishes, no adapter polls.
 
+use crate::claim_collision;
 use crate::config::Config;
 use crate::enrich::{match_haystack, match_keys, match_tickers};
 use crate::event::Event;
 use crate::pipeline::{corroborating_sources, first_ingest_time, merged_catalysts};
-use crate::score::{ScoreInput, score, should_alert};
+use crate::score::{ScoreInput, fresh_for_alert, score, should_alert};
 use crate::store::Store;
+use crate::{ignition, impact};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -28,6 +30,8 @@ pub struct Delta {
     pub source: String,
     pub tickers: Vec<String>,
     pub catalysts: Vec<String>,
+    pub ignition: Vec<String>,
+    pub claim_collisions: Vec<String>,
     pub recorded_score: f64,
     pub replayed_score: f64,
     pub recorded_alert: bool,
@@ -49,10 +53,13 @@ pub struct Report {
     pub no_longer_alerting: Vec<Delta>,
     pub movers: Vec<Delta>,
     pub catalyst_counts: BTreeMap<String, usize>,
+    pub ignition_surges: usize,
+    pub claim_collisions: usize,
 }
 
 /// Re-evaluate one persisted event under `cfg`, as of its ingestion time.
-fn replay_event(event: &Event, cfg: &Config) -> Delta {
+fn replay_event(event: &Event, cfg: &Config, history: &[Event]) -> (Delta, Event) {
+    let observed_at = event.last_observed_at();
     let parts = [event.title.as_str(), event.raw_text.as_str()];
     let haystack = match_haystack(&parts);
     let tickers = match_tickers(&parts, &cfg.tickers);
@@ -89,7 +96,7 @@ fn replay_event(event: &Event, cfg: &Config) -> Delta {
             title: &event.title,
             raw_text: &event.raw_text,
             ts_published: event.ts_published,
-            now: event.ts_ingested,
+            now: observed_at,
             catalyst_severity: crate::catalyst::max_severity(&hits),
             corroborating_sources: corroborating_sources(
                 event,
@@ -99,25 +106,74 @@ fn replay_event(event: &Event, cfg: &Config) -> Delta {
         },
         &cfg.scoring,
     );
-    let alert = should_alert(
+    let score_alert = should_alert(
         scored.score,
         &topics,
         &catalysts,
         event.ts_published,
-        event.ts_ingested,
+        observed_at,
         &cfg.scoring,
     );
 
-    Delta {
+    let mut replayed = event.clone();
+    replayed.topics = topics.clone();
+    replayed.tickers = tickers.clone();
+    replayed.catalysts = catalysts.clone();
+    replayed.read_through = impact::infer(&tickers, &hits, &cfg.impacts);
+    replayed.score = scored.score;
+    replayed.score_parts = scored.parts;
+    replayed.ignition = ignition::detect(&replayed, history, observed_at, &cfg.ignition);
+    let collisions =
+        claim_collision::detect_collisions(&replayed, history, observed_at, &cfg.claim_collision);
+    if !collisions.is_empty() {
+        replayed.claim_collisions = collisions;
+    }
+    let ignition_alert = fresh_for_alert(event.ts_published, observed_at, &cfg.scoring)
+        && ignition::should_alert(&replayed.ignition);
+    let collision_alert = fresh_for_alert(event.ts_published, observed_at, &cfg.scoring)
+        && claim_collision::should_alert(&replayed.claim_collisions, &cfg.claim_collision);
+    replayed.alerted = score_alert || ignition_alert || collision_alert;
+    let ignition_labels = replayed
+        .ignition
+        .iter()
+        .map(|signal| {
+            format!(
+                "{}:{:?}:{:.0}%",
+                signal.ticker,
+                signal.state,
+                signal.intensity * 100.0
+            )
+            .to_lowercase()
+        })
+        .collect();
+    let collision_labels = replayed
+        .claim_collisions
+        .iter()
+        .map(|collision| {
+            format!(
+                "{}:{}:{:?}:{:.0}%",
+                collision.ticker,
+                collision.axis,
+                collision.kind,
+                collision.confidence * 100.0
+            )
+            .to_lowercase()
+        })
+        .collect();
+
+    let delta = Delta {
         title: event.title.clone(),
         source: event.source.clone(),
         tickers,
         catalysts,
+        ignition: ignition_labels,
+        claim_collisions: collision_labels,
         recorded_score: event.score,
         replayed_score: scored.score,
         recorded_alert: event.alerted,
-        replayed_alert: alert,
-    }
+        replayed_alert: replayed.alerted,
+    };
+    (delta, replayed)
 }
 
 /// Pure analysis over a set of persisted events. Separated from IO so the
@@ -126,8 +182,12 @@ pub fn analyze(events: &[Event], cfg: &Config) -> Report {
     let mut report = Report::default();
     let mut movers: Vec<Delta> = Vec::new();
 
-    for event in events {
-        let delta = replay_event(event, cfg);
+    let mut ordered: Vec<&Event> = events.iter().collect();
+    ordered.sort_by_key(|event| event.last_observed_at());
+    let mut history = Vec::with_capacity(ordered.len());
+
+    for event in ordered {
+        let (delta, replayed) = replay_event(event, cfg, &history);
         report.total += 1;
         if delta.recorded_alert {
             report.recorded_alerts += 1;
@@ -138,6 +198,14 @@ pub fn analyze(events: &[Event], cfg: &Config) -> Report {
         for class in &delta.catalysts {
             *report.catalyst_counts.entry(class.clone()).or_insert(0) += 1;
         }
+        if replayed
+            .ignition
+            .iter()
+            .any(|signal| signal.state == ignition::IgnitionState::Surging)
+        {
+            report.ignition_surges += 1;
+        }
+        report.claim_collisions += replayed.claim_collisions.len();
         match (delta.recorded_alert, delta.replayed_alert) {
             (false, true) => report.newly_alerting.push(delta.clone()),
             (true, false) => report.no_longer_alerting.push(delta.clone()),
@@ -146,6 +214,7 @@ pub fn analyze(events: &[Event], cfg: &Config) -> Report {
         if delta.score_delta().abs() >= 0.05 {
             movers.push(delta);
         }
+        history.push(replayed);
     }
 
     movers.sort_by(|a, b| {
@@ -175,6 +244,8 @@ fn print_section(label: &str, deltas: &[Delta], limit: usize) {
             .iter()
             .map(String::as_str)
             .chain(delta.tickers.iter().map(String::as_str))
+            .chain(delta.ignition.iter().map(String::as_str))
+            .chain(delta.claim_collisions.iter().map(String::as_str))
             .collect();
         let tags = if tags.is_empty() {
             String::new()
@@ -207,7 +278,7 @@ fn truncate(s: &str, max: usize) -> String {
 /// Load persisted events and print the replay report.
 pub fn run(cfg: &Config, hours: i64, limit: usize) -> Result<()> {
     let store = Store::new(&cfg.service.data_dir)?;
-    let events = store.load_since(hours)?;
+    let events = store.load_records_since(hours)?;
     if events.is_empty() {
         println!(
             "no persisted events in the last {hours}h under {} — run the service first",
@@ -237,6 +308,8 @@ pub fn run(cfg: &Config, hours: i64, limit: usize) -> Result<()> {
             .collect();
         println!("catalysts detected: {}", counts.join("  "));
     }
+    println!("narrative ignition surges: {}", report.ignition_surges);
+    println!("claim collisions: {}", report.claim_collisions);
 
     print_section("NEWLY ALERTING", &report.newly_alerting, limit);
     print_section("NO LONGER ALERTING", &report.no_longer_alerting, limit);
@@ -295,6 +368,8 @@ mod tests {
                 base_secs: 5,
                 max_secs: 600,
             },
+            ignition: IgnitionConfig::default(),
+            claim_collision: ClaimCollisionConfig::default(),
             feeds: vec![],
             filtered_feeds: vec![],
             truthsocial: vec![],
@@ -323,6 +398,8 @@ mod tests {
             catalysts: vec![],
             read_through: vec![],
             market_session: None,
+            ignition: vec![],
+            claim_collisions: vec![],
         }
     }
 
@@ -371,5 +448,69 @@ mod tests {
         old.ts_ingested = Utc::now() - Duration::days(10);
         let report = analyze(&[old], &cfg(0.10));
         assert_eq!(report.replayed_alerts, 1);
+    }
+
+    #[test]
+    fn replay_reconstructs_cross_story_ignition_chronologically() {
+        let base = Utc::now() - Duration::minutes(10);
+        let mut events: Vec<Event> = [
+            (
+                "a",
+                "wire-a",
+                "Nvidia expands its developer software program",
+            ),
+            (
+                "b",
+                "wire-a",
+                "Nvidia updates its data center partner network",
+            ),
+            (
+                "c",
+                "wire-b",
+                "Nvidia changes its enterprise distribution strategy",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, source, title))| {
+            let mut item = event(title, 0.2, false);
+            item.id = id.into();
+            item.source = source.into();
+            item.canonical_url = format!("https://example.com/{id}");
+            item.ts_ingested = base + Duration::minutes(index as i64);
+            item.ts_published = Some(item.ts_ingested);
+            item
+        })
+        .collect();
+        // Prove analysis orders by ingestion time rather than trusting input.
+        events.reverse();
+
+        let report = analyze(&events, &cfg(0.99));
+        assert_eq!(report.ignition_surges, 1);
+        assert_eq!(report.replayed_alerts, 1);
+        assert_eq!(report.newly_alerting.len(), 1);
+        assert!(report.newly_alerting[0].ignition[0].starts_with("nvda:surging:"));
+    }
+
+    #[test]
+    fn replay_reconstructs_opposing_claims_without_fuzzy_merging_them() {
+        let base = Utc::now() - Duration::minutes(5);
+        let mut raised = event("Nvidia raises guidance for the fourth quarter", 0.3, false);
+        raised.id = "raise".into();
+        raised.source = "wire-a".into();
+        raised.ts_ingested = base;
+        raised.ts_published = Some(base);
+
+        let mut cut = event("Nvidia cuts guidance for the fourth quarter", 0.3, false);
+        cut.id = "cut".into();
+        cut.source = "wire-b".into();
+        cut.ts_ingested = base + Duration::minutes(2);
+        cut.ts_published = Some(cut.ts_ingested);
+
+        let report = analyze(&[cut, raised], &cfg(0.99));
+        assert_eq!(report.claim_collisions, 1);
+        assert_eq!(report.replayed_alerts, 1);
+        assert_eq!(report.newly_alerting.len(), 1);
+        assert!(report.newly_alerting[0].claim_collisions[0].contains("guidance"));
     }
 }

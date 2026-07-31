@@ -122,6 +122,12 @@ recency = 0.15
 [backoff]
 base_secs = 5
 max_secs = 600
+
+[ignition]
+enabled = true
+
+[claim_collision]
+enabled = true
 {feed_blocks}"#,
             data = dir.join("data").display(),
         ),
@@ -445,6 +451,212 @@ async fn catalysts_corroboration_and_session_ride_the_real_pipeline() {
 }
 
 #[tokio::test]
+async fn distinct_weak_headlines_escalate_when_a_cross_source_narrative_ignites() {
+    let dir = scratch("ignition");
+    let cfg = write_config(
+        &dir,
+        &[
+            ("wire-a", "https://example.com/a.xml", 3),
+            ("wire-b", "https://example.com/b.xml", 3),
+        ],
+    );
+    let harness = Harness::new(dir.clone(), cfg);
+    let now = chrono::Utc::now();
+
+    for (index, title) in [
+        "Nvidia expands its developer software program",
+        "Nvidia updates its data center partner network",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let outcome = harness
+            .pipeline
+            .ingest(
+                "wire-a",
+                3,
+                &[],
+                vec![RawItem {
+                    title: title.into(),
+                    url: format!("https://example.com/a/{index}"),
+                    raw_text: String::new(),
+                    ts_published: Some(now),
+                }],
+            )
+            .await;
+        assert_eq!(outcome.new, 1);
+    }
+
+    let before = harness.bus.recent(2);
+    assert!(before.iter().all(|event| !event.alerted));
+    assert!(
+        before.iter().any(|event| {
+            event
+                .ignition
+                .iter()
+                .any(|signal| signal.state == vestitor::ignition::IgnitionState::Building)
+        }),
+        "the second distinct headline should expose a building narrative"
+    );
+
+    let outcome = harness
+        .pipeline
+        .ingest(
+            "wire-b",
+            3,
+            &[],
+            vec![RawItem {
+                title: "Nvidia changes its enterprise distribution strategy".into(),
+                url: "https://example.com/b/third".into(),
+                raw_text: String::new(),
+                ts_published: Some(now),
+            }],
+        )
+        .await;
+    assert_eq!(outcome.new, 1, "distinct stories must not be deduplicated");
+
+    let event = harness.bus.recent(1).pop().unwrap();
+    assert!(
+        event.score < harness.cfg.load().scoring.threshold,
+        "the individual headline must remain below the normal alert threshold"
+    );
+    assert!(
+        event.alerted,
+        "the sequence, not the weak headline, should alert"
+    );
+    let signal = event
+        .ignition
+        .iter()
+        .find(|signal| signal.ticker == "NVDA")
+        .expect("NVDA ignition signal");
+    assert_eq!(signal.state, vestitor::ignition::IgnitionState::Surging);
+    assert_eq!(signal.distinct_events, 3);
+    assert_eq!(signal.distinct_sources, 2);
+    assert_eq!(signal.evidence.len(), 3);
+    assert!(
+        signal
+            .evidence
+            .iter()
+            .all(|evidence| evidence.exposure == "direct")
+    );
+
+    let persisted = harness.jsonl_lines();
+    assert_eq!(persisted.last().unwrap().ignition[0].distinct_events, 3);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn opposing_cross_source_claims_stay_distinct_and_alert_below_threshold() {
+    let dir = scratch("claim-collision");
+    let cfg = write_config(
+        &dir,
+        &[
+            ("wire-a", "https://example.com/a.xml", 3),
+            ("wire-b", "https://example.com/b.xml", 3),
+        ],
+    );
+    let harness = Harness::new(dir.clone(), cfg);
+    let now = chrono::Utc::now();
+
+    let first = RawItem {
+        title: "Nvidia raises guidance for the fourth quarter".into(),
+        url: "https://example.com/a/raise".into(),
+        raw_text: String::new(),
+        ts_published: Some(now),
+    };
+    assert_eq!(
+        harness
+            .pipeline
+            .ingest("wire-a", 3, &[], vec![first])
+            .await
+            .new,
+        1
+    );
+    assert!(!harness.bus.recent(1)[0].alerted);
+
+    let second = RawItem {
+        title: "Nvidia cuts guidance for the fourth quarter".into(),
+        url: "https://example.com/b/cut".into(),
+        raw_text: String::new(),
+        ts_published: Some(now),
+    };
+    let outcome = harness
+        .pipeline
+        .ingest("wire-b", 3, &[], vec![second])
+        .await;
+    assert_eq!(outcome.new, 1, "opposing claims must not fuzzy-deduplicate");
+    assert_eq!(outcome.merged, 0);
+
+    let events = harness.bus.recent(10);
+    assert_eq!(events.len(), 2);
+    let collision_event = &events[0];
+    assert!(collision_event.score < harness.cfg.load().scoring.threshold);
+    assert!(collision_event.alerted, "the claim collision should alert");
+    let collision = &collision_event.claim_collisions[0];
+    assert_eq!(collision.ticker, "NVDA");
+    assert_eq!(collision.axis, "guidance");
+    assert_eq!(
+        collision.kind,
+        vestitor::claim_collision::CollisionKind::CrossSource
+    );
+    assert_eq!(collision.prior.matched_phrase, "raises guidance");
+    assert_eq!(collision.current.matched_phrase, "cuts guidance");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn same_url_opposing_revision_is_preserved_as_a_reversal() {
+    let dir = scratch("claim-reversal");
+    let cfg = write_config(&dir, &[("company", "https://example.com/feed", 3)]);
+    let harness = Harness::new(dir.clone(), cfg);
+    let now = chrono::Utc::now();
+
+    harness
+        .pipeline
+        .ingest(
+            "company",
+            3,
+            &[],
+            vec![RawItem {
+                title: "Nvidia raises guidance for the fourth quarter".into(),
+                url: "https://example.com/live-guidance".into(),
+                raw_text: String::new(),
+                ts_published: Some(now),
+            }],
+        )
+        .await;
+    let outcome = harness
+        .pipeline
+        .ingest(
+            "company",
+            3,
+            &[],
+            vec![RawItem {
+                title: "Nvidia cuts guidance for the fourth quarter".into(),
+                url: "https://example.com/live-guidance".into(),
+                raw_text: String::new(),
+                ts_published: Some(now + chrono::Duration::minutes(1)),
+            }],
+        )
+        .await;
+    assert_eq!(outcome.merged, 1);
+
+    let event = harness.bus.recent(1).pop().unwrap();
+    assert!(event.alerted);
+    assert_eq!(event.claim_collisions.len(), 1);
+    assert_eq!(
+        event.claim_collisions[0].kind,
+        vestitor::claim_collision::CollisionKind::Reversal
+    );
+    assert_eq!(event.claim_collisions[0].prior.event_id, event.id);
+    assert_eq!(event.claim_collisions[0].current.event_id, event.id);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn catalyst_news_surfaces_auditable_second_order_tickers_without_score_inflation() {
     let dir = scratch("read-through");
     let url = serve_feed(feed_body(&[(
@@ -739,6 +951,12 @@ async fn http_surface_serves_recent_health_and_a_live_stream() {
     assert_eq!(presentation_config["priority_topics"][0], "hormuz");
     assert_eq!(presentation_config["max_alert_age_mins"], 15);
     assert_eq!(presentation_config["weights"]["ticker_match"], 0.25);
+    assert_eq!(presentation_config["ignition"]["enabled"], true);
+    assert_eq!(presentation_config["claim_collision"]["enabled"], true);
+    assert_eq!(
+        presentation_config["claim_collision"]["alert_confidence"],
+        0.55
+    );
     assert_eq!(presentation_config["sources"][0]["id"], "test-newsroom");
     assert_eq!(presentation_config["sources"][0]["kind"], "rss");
 
