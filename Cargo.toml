@@ -9,6 +9,7 @@ arc-swap = "1.9.2"
 async-trait = "0.1.91"
 axum = "0.8.9"
 chrono = "0.4.45"
+chrono-tz = "0.10"
 clap = { version = "4.6.4", features = ["derive"] }
 feed-rs = "2.4.0"
 futures = "0.3.33"

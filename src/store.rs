@@ -149,6 +149,8 @@ mod tests {
             alerted: false,
             sources: vec![],
             score_parts: BTreeMap::new(),
+            catalysts: vec![],
+            market_session: None,
         }
     }
 

@@ -100,9 +100,18 @@ pub struct ScoringConfig {
     /// Topics that alert whenever they are fresh, regardless of numeric score.
     #[serde(default)]
     pub priority_topics: Vec<String>,
+    /// Catalyst classes (see `catalyst::known_classes`) that alert whenever
+    /// fresh, regardless of numeric score. A trading halt should wake the
+    /// trader even from a source with no mapped ticker.
+    #[serde(default)]
+    pub priority_catalysts: Vec<String>,
     /// An old backfill item is useful history, but must never wake the trader.
     #[serde(default = "d_max_alert_age")]
     pub max_alert_age_mins: i64,
+    /// Sources arriving within this many minutes of the first sighting count
+    /// as corroboration momentum; a pickup hours later is archival, not signal.
+    #[serde(default = "d_corroboration_window")]
+    pub corroboration_window_mins: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +121,13 @@ pub struct ScoringWeights {
     pub ticker_match: f64,
     pub hard_numbers: f64,
     pub recency: f64,
+    /// Weight of the detected catalyst class (guidance cut, M&A, halt, ...).
+    /// Defaulted so a pre-catalyst config file keeps loading.
+    #[serde(default = "d_w_catalyst")]
+    pub catalyst: f64,
+    /// Weight of multi-source corroboration momentum.
+    #[serde(default = "d_w_corroboration")]
+    pub corroboration: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,6 +275,15 @@ fn d_halflife() -> f64 {
 fn d_max_alert_age() -> i64 {
     15
 }
+fn d_corroboration_window() -> i64 {
+    30
+}
+fn d_w_catalyst() -> f64 {
+    0.15
+}
+fn d_w_corroboration() -> f64 {
+    0.10
+}
 fn d_backoff_base() -> u64 {
     5
 }
@@ -398,7 +423,13 @@ fn validate(cfg: &Config) -> Result<()> {
         cfg.scoring.threshold
     );
     let w = &cfg.scoring.weights;
-    let total = w.source_tier + w.topic_match + w.ticker_match + w.hard_numbers + w.recency;
+    let total = w.source_tier
+        + w.topic_match
+        + w.ticker_match
+        + w.hard_numbers
+        + w.recency
+        + w.catalyst
+        + w.corroboration;
     anyhow::ensure!(
         total > 0.0,
         "scoring weights sum to zero — every event would score 0"
@@ -417,6 +448,17 @@ fn validate(cfg: &Config) -> Result<()> {
             "scoring.priority_topics references unknown topic {topic:?}"
         );
     }
+    for class in &cfg.scoring.priority_catalysts {
+        anyhow::ensure!(
+            crate::catalyst::is_known_class(class),
+            "scoring.priority_catalysts references unknown catalyst class {class:?} — known: {}",
+            crate::catalyst::known_classes().join(", ")
+        );
+    }
+    anyhow::ensure!(
+        cfg.scoring.corroboration_window_mins >= 0,
+        "scoring.corroboration_window_mins must be non-negative"
+    );
     Ok(())
 }
 

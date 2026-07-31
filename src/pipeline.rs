@@ -6,6 +6,7 @@
 
 use crate::adapters::source_specs;
 use crate::bus::Bus;
+use crate::catalyst;
 use crate::config::Config;
 use crate::config::ConfigHandle;
 use crate::dedup::{DedupIndex, Match};
@@ -14,8 +15,9 @@ use crate::event::{Event, RawItem, SourceRef, event_id};
 use crate::health::HealthRegistry;
 use crate::normalize::{canonicalize_url, normalize_title};
 use crate::score::{ScoreInput, score, should_alert};
+use crate::session::session_at;
 use crate::store::Store;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -199,6 +201,8 @@ impl Pipeline {
         let haystack = match_haystack(&[&item.title, &item.raw_text]);
         let tickers = match_tickers(&[&item.title, &item.raw_text], &cfg.tickers);
         let topics = merge_topics(match_keys(&haystack, &cfg.topics), feed_topics);
+        let hits = catalyst::detect(&item.title, &item.raw_text);
+        let catalysts: Vec<String> = hits.iter().map(|hit| hit.class.to_string()).collect();
 
         let scored = score(
             &ScoreInput {
@@ -209,10 +213,19 @@ impl Pipeline {
                 raw_text: &item.raw_text,
                 ts_published: item.ts_published,
                 now,
+                catalyst_severity: catalyst::max_severity(&hits),
+                corroborating_sources: 1,
             },
             &cfg.scoring,
         );
-        let alerted = should_alert(scored.score, &topics, item.ts_published, now, &cfg.scoring);
+        let alerted = should_alert(
+            scored.score,
+            &topics,
+            &catalysts,
+            item.ts_published,
+            now,
+            &cfg.scoring,
+        );
 
         let event = Event {
             id: id.clone(),
@@ -233,6 +246,8 @@ impl Pipeline {
                 ts_ingested: now,
             }],
             score_parts: scored.parts,
+            catalysts,
+            market_session: Some(session_at(item.ts_published.unwrap_or(now))),
         };
 
         if let Some(latency) = event.latency_secs()
@@ -332,6 +347,17 @@ impl Pipeline {
         event.tickers = tickers.into_iter().collect();
         event.topics = topics.into_iter().collect();
 
+        // Catalysts union across every wording of the story: one wire's
+        // headline may name the halt, another the bankruptcy filing.
+        let hits = merged_catalysts(&[
+            (&event.title, &event.raw_text),
+            (&item.title, &item.raw_text),
+        ]);
+        event.catalysts = hits.iter().map(|hit| hit.class.to_string()).collect();
+
+        let first_ingest = first_ingest_time(&event, now);
+        event.market_session = Some(session_at(event.ts_published.unwrap_or(first_ingest)));
+
         let scored = score(
             &ScoreInput {
                 tier,
@@ -341,6 +367,12 @@ impl Pipeline {
                 raw_text: &item.raw_text,
                 ts_published: item.ts_published,
                 now,
+                catalyst_severity: catalyst::max_severity(&hits),
+                corroborating_sources: corroborating_sources(
+                    &event,
+                    first_ingest,
+                    cfg.scoring.corroboration_window_mins,
+                ),
             },
             &cfg.scoring,
         );
@@ -351,6 +383,7 @@ impl Pipeline {
         let current_alert = should_alert(
             event.score,
             &event.topics,
+            &event.catalysts,
             item.ts_published,
             now,
             &cfg.scoring,
@@ -398,6 +431,60 @@ impl Pipeline {
     }
 }
 
+/// Union of catalyst detections across several wordings of the same story,
+/// keeping the strongest severity seen per class, strongest class first.
+pub(crate) fn merged_catalysts(texts: &[(&str, &str)]) -> Vec<catalyst::CatalystHit> {
+    let mut best: std::collections::BTreeMap<&'static str, f64> = std::collections::BTreeMap::new();
+    for (title, raw_text) in texts {
+        for hit in catalyst::detect(title, raw_text) {
+            let entry = best.entry(hit.class).or_insert(0.0);
+            if hit.severity > *entry {
+                *entry = hit.severity;
+            }
+        }
+    }
+    let mut hits: Vec<catalyst::CatalystHit> = best
+        .into_iter()
+        .map(|(class, severity)| catalyst::CatalystHit { class, severity })
+        .collect();
+    hits.sort_by(|a, b| {
+        b.severity
+            .partial_cmp(&a.severity)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.class.cmp(b.class))
+    });
+    hits
+}
+
+/// When the story was first seen by any source; the anchor the corroboration
+/// window is measured from.
+pub(crate) fn first_ingest_time(event: &Event, fallback: DateTime<Utc>) -> DateTime<Utc> {
+    event
+        .sources
+        .iter()
+        .map(|source| source.ts_ingested)
+        .min()
+        .unwrap_or(fallback)
+}
+
+/// Distinct sources that reported the story within the corroboration window of
+/// its first sighting. A pickup hours later is archival, not momentum.
+pub(crate) fn corroborating_sources(
+    event: &Event,
+    first_ingest: DateTime<Utc>,
+    window_mins: i64,
+) -> usize {
+    let window = chrono::Duration::minutes(window_mins.max(0));
+    event
+        .sources
+        .iter()
+        .filter(|source| source.ts_ingested.signed_duration_since(first_ingest) <= window)
+        .map(|source| source.source.as_str())
+        .collect::<HashSet<_>>()
+        .len()
+        .max(1)
+}
+
 fn refresh_event(event: &mut Event, cfg: &Config) {
     let parts = [event.title.as_str(), event.raw_text.as_str()];
     let haystack = match_haystack(&parts);
@@ -419,6 +506,11 @@ fn refresh_event(event: &mut Event, cfg: &Config) {
     }
     event.topics = topics.into_iter().collect();
 
+    let hits = merged_catalysts(&[(&event.title, &event.raw_text)]);
+    event.catalysts = hits.iter().map(|hit| hit.class.to_string()).collect();
+    let first_ingest = first_ingest_time(event, event.ts_ingested);
+    event.market_session = Some(session_at(event.ts_published.unwrap_or(first_ingest)));
+
     let tier = cfg
         .source_meta(&event.source)
         .map(|meta| meta.tier)
@@ -432,6 +524,12 @@ fn refresh_event(event: &mut Event, cfg: &Config) {
             raw_text: &event.raw_text,
             ts_published: event.ts_published,
             now: Utc::now(),
+            catalyst_severity: catalyst::max_severity(&hits),
+            corroborating_sources: corroborating_sources(
+                event,
+                first_ingest,
+                cfg.scoring.corroboration_window_mins,
+            ),
         },
         &cfg.scoring,
     );
@@ -440,6 +538,7 @@ fn refresh_event(event: &mut Event, cfg: &Config) {
     event.alerted = should_alert(
         event.score,
         &event.topics,
+        &event.catalysts,
         event.ts_published,
         Utc::now(),
         &cfg.scoring,

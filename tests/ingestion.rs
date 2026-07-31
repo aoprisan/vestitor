@@ -386,6 +386,65 @@ async fn the_same_story_from_two_sources_is_one_event_with_both_attached() {
 }
 
 #[tokio::test]
+async fn catalysts_corroboration_and_session_ride_the_real_pipeline() {
+    let dir = scratch("catalyst");
+    // Same catalyst story from two *same-tier* wires: any score lift can only
+    // come from corroboration, not from a tier upgrade.
+    let wire_a = serve_feed(feed_body(&[(
+        "Micron cuts guidance on weakening HBM demand",
+        "/news/mu-warning",
+    )]))
+    .await;
+    let wire_b = serve_feed(feed_body(&[(
+        "Micron cuts guidance citing weakening HBM demand",
+        "/story/micron-guidance-cut",
+    )]))
+    .await;
+
+    let cfg = write_config(&dir, &[("wire-a", &wire_a, 2), ("wire-b", &wire_b, 2)]);
+    let harness = Harness::new(dir.clone(), cfg);
+
+    harness.poll_once("wire-a").await;
+    let single = harness.bus.recent(1)[0].clone();
+    assert_eq!(
+        single.catalysts,
+        vec!["guidance".to_string()],
+        "a guidance cut must classify"
+    );
+    assert!(
+        single.market_session.is_some(),
+        "every live event carries its market session"
+    );
+    assert_eq!(single.score_parts["corroboration"], 0.0);
+    assert!(single.score_parts["catalyst"] > 0.0);
+
+    let outcome = harness.poll_once("wire-b").await;
+    assert_eq!(outcome.merged, 1);
+
+    let merged = harness.bus.recent(1)[0].clone();
+    assert_eq!(merged.sources.len(), 2);
+    assert!(
+        merged.score > single.score,
+        "a second same-tier source must raise the score via corroboration: {} -> {}",
+        single.score,
+        merged.score
+    );
+    assert_eq!(
+        merged.score_parts["corroboration"], 0.7,
+        "two sources inside the window score the two-source corroboration value"
+    );
+    assert_eq!(merged.catalysts, vec!["guidance".to_string()]);
+
+    // The persisted JSONL carries the new fields, so replay and restart see them.
+    let stored = harness.jsonl_lines();
+    let last = stored.last().unwrap();
+    assert_eq!(last.catalysts, vec!["guidance".to_string()]);
+    assert!(last.market_session.is_some());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn same_source_boilerplate_urls_stay_separate() {
     let dir = scratch("same-source-dedup");
     let url = serve_feed(feed_body(&[

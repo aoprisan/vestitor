@@ -37,6 +37,11 @@ probe-all:
 probe-source source:
     cargo run --release -- --config {{config}} probe --source {{source}}
 
+# Re-score persisted history under the current config and print the alert diff.
+# Run after editing [scoring] to see the impact before trusting it live.
+replay hours="24":
+    cargo run --release -- --config {{config}} replay --hours {{hours}}
+
 # Live event stream.
 stream port="8787":
     curl -N localhost:{{port}}/stream

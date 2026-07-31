@@ -7,6 +7,7 @@
 
 pub mod adapters;
 pub mod bus;
+pub mod catalyst;
 pub mod config;
 pub mod dedup;
 pub mod enrich;
@@ -16,6 +17,8 @@ pub mod http;
 pub mod normalize;
 pub mod pipeline;
 pub mod probe;
+pub mod replay;
 pub mod score;
 pub mod service;
+pub mod session;
 pub mod store;
